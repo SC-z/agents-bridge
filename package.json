@@ -1,0 +1,52 @@
+{
+  "name": "agents-bridge",
+  "version": "2.7.4",
+  "description": "Local, account-free MCP task board and relay connecting Codex, Claude, Antigravity Desktop sessions and CLI agents on one machine.",
+  "keywords": [
+    "mcp",
+    "codex",
+    "claude-code",
+    "claude-desktop",
+    "antigravity",
+    "agents-bridge",
+    "model-context-protocol"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SC-z/agents-bridge.git"
+  },
+  "homepage": "https://github.com/SC-z/agents-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/SC-z/agents-bridge/issues"
+  },
+  "type": "module",
+  "bin": {
+    "agents-bridge": "scripts/setup.mjs",
+    "agents-bridge-mcp": "src/local-board-mcp.mjs",
+    "agents-bridge-relay": "scripts/install-background-relay.mjs"
+  },
+  "files": [
+    "src",
+    "scripts",
+    "!scripts/run-tests.mjs",
+    "assets",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "start": "node src/local-board-mcp.mjs",
+    "test": "node scripts/run-tests.mjs",
+    "install:background": "node scripts/install-background-relay.mjs",
+    "version": "node scripts/sync-version.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "zod": "^4.6.7"
+  }
+}

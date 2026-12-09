@@ -1,0 +1,11 @@
+node_modules/
+*.log
+.env*
+.DS_Store
+.claude/
+/desktop-demo.gif
+/desktop-demo.mp4
+.agentgate/
+.sites-runtime/
+receipt*.json
+/extensions/*.mcpb

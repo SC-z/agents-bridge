@@ -1,0 +1,685 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { it } from "node:test";
+import { createHash, randomUUID } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ListRootsRequestSchema, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createReleaseSnapshot, prepareReleaseSnapshot, sourceRevision } from "../src/release-snapshot.mjs";
+import { clientToolListState, runSupervisor, supervisorInterval } from "../src/mcp-supervisor.mjs";
+import { createProcessReaper, processAlive, waitForExit } from "./helpers/process-reaper.mjs";
+
+const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const workerSource = `
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { createReloadControl } from './reload-control.mjs';
+const VERSION = 'A';
+const ENTRY = process.env.TEST_ENTRY;
+const STATUS = 'native_relay_status';
+let records = [];
+let pending = false;
+let reverseId = 0;
+const reverse = new Map();
+const reply = message => process.stdout.write(JSON.stringify(message) + '\\n');
+const control = createReloadControl({entry: ENTRY, inspect: () => pending ? 'Waiting for original reply' : null,
+  activate: () => {
+    if (process.env.TEST_ACTIVATIONS) fs.appendFileSync(process.env.TEST_ACTIVATIONS, Date.now() + '\\n');
+    if (process.env.TEST_CRASH_ACTIVATION && fs.existsSync(process.env.TEST_CRASH_ACTIVATION)) process.exit(10);
+  },
+  exportState: () => ({records}), restore: state => { if (VERSION === 'FAIL_RESTORE') throw new Error('Incompatible saved state'); records = state.records; }});
+control.listen();
+readline.createInterface({input: process.stdin}).on('line', async line => {
+  const msg = JSON.parse(line);
+  if (!msg.method) { const done = reverse.get(msg.id); if (done) { reverse.delete(msg.id); done(msg.result); } return; }
+  if (!Object.hasOwn(msg, 'id')) return;
+  try {
+    let result;
+    if (msg.method === 'initialize' && process.env.TEST_INITIALIZE_DELAY) await new Promise(resolve => setTimeout(resolve, Number(process.env.TEST_INITIALIZE_DELAY)));
+    if (msg.method === 'initialize' && process.env.TEST_INITIALIZED_MARKER) fs.writeFileSync(process.env.TEST_INITIALIZED_MARKER, 'answered');
+    if (msg.method === 'initialize') result = {protocolVersion:msg.params.protocolVersion,capabilities:{tools:process.env.TEST_NO_LIST_CHANGED ? {} : {listChanged:true}},serverInfo:{name:'fixture',version:VERSION}};
+    else if (msg.method === 'tools/list') result = {tools:[{name:STATUS,description:VERSION === 'CHANGED_CATALOG' ? 'Changed tools' : 'Read test worker',inputSchema:{type:'object'}}]};
+    else if (msg.method === 'ping') result = {};
+    else result = await control.run(async () => {
+      const name = msg.params.name;
+      if (name === 'hold') pending = true;
+      if (name === 'release') pending = false;
+      if (name === 'add' || name === 'slow' || name === 'crash') {
+        records.push(msg.params.arguments.value);
+        fs.appendFileSync(process.env.TEST_LEDGER, msg.params.arguments.value + '\\n');
+      }
+      if (name === 'slow') await new Promise(resolve => setTimeout(resolve, 700));
+      if (name === 'crash') process.exit(9);
+      let roots;
+      if (name === 'reverse') roots = await new Promise(resolve => {
+        const id = ++reverseId; reverse.set(id, resolve); reply({jsonrpc:'2.0',id,method:'roots/list'});
+      });
+      return {content:[{type:'text',text:VERSION}],structuredContent:{version:VERSION,records,pending,roots,meta:msg.params._meta}};
+    });
+    reply({jsonrpc:'2.0',id:msg.id,result});
+  } catch(error) { reply({jsonrpc:'2.0',id:msg.id,error:{code:-32603,message:error.message}}); }
+});
+process.on('disconnect', () => process.exit(0));
+process.stdin.on('end', () => process.exit(0));
+`;
+
+function installation(t, entry = "native-relay-companion.mjs") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-supervisor-test-"));
+  fs.mkdirSync(path.join(root, "src"));
+  fs.mkdirSync(path.join(root, "node_modules"));
+  fs.writeFileSync(path.join(root, "package.json"), '{"type":"module","version":"1"}');
+  fs.copyFileSync(path.join(repository, "src/reload-control.mjs"), path.join(root, "src/reload-control.mjs"));
+  fs.writeFileSync(path.join(root, "src", entry), workerSource);
+  const launcher = path.join(root, "launcher.mjs");
+  fs.writeFileSync(launcher, `import {runSupervisor} from ${JSON.stringify(new URL("../src/mcp-supervisor.mjs", import.meta.url).href)}; await runSupervisor(${JSON.stringify(entry)}, {root:${JSON.stringify(root)}});`);
+  return { root, entry, launcher, ledger: path.join(root, "ledger.txt"), cleanup() { fs.rmSync(root, { recursive: true, force: true }); }, update(version) { fs.writeFileSync(path.join(root, "src", entry), workerSource.replace("const VERSION = 'A'", `const VERSION = '${version}'`)); } };
+}
+
+async function connect(t, fixture, extraEnv = {}) {
+  const client = new Client({ name: "reload-test", version: "1" }, { capabilities: { roots: { listChanged: true } } });
+  client.setRequestHandler(ListRootsRequestSchema, () => ({ roots: [{ uri: "file:///test-project" }] }));
+  const env = {
+    ...process.env, CODEX_BRIDGE_RUNTIME_CACHE: path.join(fixture.root, "cache"), CODEX_BRIDGE_RELOAD_POLL_MS: "100",
+    CODEX_BRIDGE_RELOAD_SETTLE_MS: "100", TEST_ENTRY: fixture.entry, TEST_LEDGER: fixture.ledger,
+    HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: path.join(fixture.root, "Roaming"), LOCALAPPDATA: path.join(fixture.root, "Local"),
+    CODEX_HOME: path.join(fixture.root, ".codex"), XDG_CONFIG_HOME: path.join(fixture.root, ".config"), AGENT_RELAY_DIRECTORY: path.join(fixture.root, "background-relay"),
+  };
+  for (const name of ["CODEX_BRIDGE_DESKTOP_TASKS", "AGENT_RELAY_TOKEN", "AGENT_RELAY_WORKER_ID", "AGENT_RELAY_ENDPOINT", "AGENT_RELAY_REQUEST_ID"]) delete env[name];
+  Object.assign(env, extraEnv);
+  const transport = new StdioClientTransport({ command: fixture.node ?? process.execPath, args: [fixture.launcher], env, stderr: "pipe" });
+  let stderr = "";
+  transport.stderr.on("data", data => { stderr += data; if(process.env.TEST_RELOAD_DEBUG) process.stderr.write(data); });
+  const reaper = createProcessReaper();
+  t.after(async () => {
+    await client.close();
+    const leaked = await reaper.reap();
+    fixture.cleanup();
+    assert.deepEqual(leaked, [], `Processes outlived their MCP client: ${leaked.join(", ")}\n${stderr}`);
+  });
+  await client.connect(transport);
+  reaper.track(transport.pid);
+  const statusTool = "native_relay_status";
+  const call = async (name = statusTool, args = {}, meta) => {
+    const result = await client.callTool({name, arguments: args, ...(meta ? {_meta:meta} : {})});
+    reaper.track(result.structuredContent?.autoReload?.supervisorPid, result.structuredContent?.autoReload?.workerPid);
+    return result;
+  };
+  return { client, call, reaper, stderr: () => stderr };
+}
+
+async function eventually(read, predicate, errorDetails = () => "") {
+  const deadline = Date.now() + 12000;
+  let value;
+  do {
+    value = await read();
+    if (predicate(value)) return value;
+    await new Promise(resolve => setTimeout(resolve, 80));
+  } while (Date.now() < deadline);
+  assert.fail(`Reload did not settle: ${JSON.stringify(value)} ${errorDetails()}`);
+}
+
+it("bounds supervisor intervals without changing valid configuration", () => {
+  for (const fallback of [1000, 1500, 60000]) {
+    for (const value of [undefined, "", "invalid", "NaN", "Infinity", "-Infinity", "0", "-1"]) {
+      assert.equal(supervisorInterval(value, fallback), fallback, `${value}: ${fallback}`);
+    }
+    for (const value of ["0.01", "1", "99.9"]) assert.equal(supervisorInterval(value, fallback), 100);
+    for (const value of ["100", "100.5", "2500", "2147483647"]) {
+      assert.equal(supervisorInterval(value, fallback), Number(value));
+    }
+    for (const value of ["2147483648", "4294967296", "1e300"]) {
+      assert.equal(supervisorInterval(value, fallback), 2147483647);
+    }
+  }
+});
+
+for (const value of ["Infinity", "4294967296"]) {
+  it(`prevents timer overflow for reload interval ${value}`, async t => {
+    const fixture = installation(t);
+    const api = await connect(t, fixture, { CODEX_BRIDGE_RELOAD_POLL_MS: value, CODEX_BRIDGE_RELOAD_SETTLE_MS: value });
+    assert.equal((await api.call()).structuredContent.version, "A");
+    assert.doesNotMatch(api.stderr(), /TimeoutOverflowWarning/);
+  });
+}
+
+for (const entry of ["native-relay-companion.mjs"]) {
+  it(`reloads ${entry} on the same MCP connection and retains completed state`, async t => {
+    const fixture = installation(t, entry);
+    const api = await connect(t, fixture);
+    const before = await api.call();
+    await api.call("add", {value:"original"});
+    fixture.update("B");
+    const after = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+    assert.equal(after.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);
+    assert.notEqual(after.structuredContent.autoReload.workerPid, before.structuredContent.autoReload.workerPid);
+    assert.deepEqual(after.structuredContent.records, ["original"]);
+    assert.equal(after.structuredContent.autoReload.reloads, 1);
+    assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "original\n");
+    const reverse = await api.call("reverse", {}, {"test/caller":"preserved"});
+    assert.deepEqual(reverse.structuredContent.roots.roots, [{uri:"file:///test-project"}]);
+    assert.equal(reverse.structuredContent.meta["test/caller"], "preserved");
+  });
+}
+
+it("refuses to supervise any entry point other than the native relay companion", async () => {
+  for (const entry of ["index.mjs", "claude-bridge.mjs", "antigravity-bridge.mjs", "local-board-mcp.mjs"]) {
+    await assert.rejects(runSupervisor(entry), /Expected one of: native-relay-companion\.mjs/);
+  }
+});
+
+it("reports what changed in the tool list a client already holds", () => {
+  const status = { name: "status", description: "old" };
+  const removed = { name: "start_session" };
+  const added = { name: "new_tool" };
+  assert.deepEqual(clientToolListState(null, [status], false), { state: "unknown", added: [], removed: [], changed: [] });
+  assert.deepEqual(clientToolListState([status], null, false), { state: "current", added: [], removed: [], changed: [] });
+  assert.deepEqual(clientToolListState([status], [{ ...status }], false), { state: "current", added: [], removed: [], changed: [] });
+  assert.deepEqual(clientToolListState([status, removed], [{ ...status, description: "new" }, added], false),
+    { state: "stale", added: ["new_tool"], removed: ["start_session"], changed: ["status"] });
+  assert.equal(clientToolListState([removed], [], true).state, "refreshed");
+});
+
+it("warns that an open conversation can hold an old tool list after a reload", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  await api.client.listTools();
+  const before = await api.call();
+  assert.equal(before.structuredContent.autoReload.clientToolList.state, "current");
+  assert.doesNotMatch(before.content.at(-1).text, /client tool list/);
+  fixture.update("CHANGED_CATALOG");
+  const after = await eventually(api.call, value => value.structuredContent.version === "CHANGED_CATALOG", api.stderr);
+  assert.equal(after.structuredContent.autoReload.state, "current");
+  assert.deepEqual(after.structuredContent.autoReload.clientToolList, { state: "stale", added: [], removed: [], changed: ["native_relay_status"] });
+  assert.match(after.content.at(-1).text, /client tool list: stale.*changed: native_relay_status.*start a new conversation/s);
+  await api.client.listTools();
+  const refreshed = await api.call();
+  assert.equal(refreshed.structuredContent.autoReload.clientToolList.state, "refreshed");
+  assert.match(refreshed.content.at(-1).text, /client tool list: refreshed.*opened before this update/s);
+});
+
+for (const entry of ["native-relay-companion.mjs"]) {
+  it(`recovers ${entry} after a dispatched write without replay and refreshes its tool catalog`, async t => {
+    const fixture = installation(t, entry);
+    const api = await connect(t, fixture, { CODEX_BRIDGE_RECOVERY_DELAY_MS: "600", CODEX_BRIDGE_DESKTOP_TASKS: "0" });
+    let catalogChanges = 0;
+    api.client.setNotificationHandler(ToolListChangedNotificationSchema, () => { catalogChanges++; });
+    const before = await api.call();
+    assert.equal("routingConfiguration" in before.structuredContent.autoReload, false);
+    await assert.rejects(api.call("crash", { value: "uncertain" }), (error) => {
+      assert.equal(error.data.diagnostic.deliveryState, "unknown");
+      assert.equal(error.data.diagnostic.sent, null);
+      assert.equal(error.data.diagnostic.retrySafe, false);
+      return true;
+    });
+    fixture.update("CHANGED_CATALOG");
+    await assert.rejects(api.call("add", { value: "must-not-send" }), (error) => {
+      assert.equal(error.data.diagnostic.deliveryState, "not_sent");
+      return true;
+    });
+    const after = await eventually(() => api.call().catch(error => ({ error: error.message })), value => value.structuredContent?.autoReload.recoveries === 1, api.stderr);
+    assert.equal(after.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);
+    assert.notEqual(after.structuredContent.autoReload.workerPid, before.structuredContent.autoReload.workerPid);
+    assert.equal(catalogChanges, 1);
+    assert.equal((await api.client.listTools()).tools[0].description, "Changed tools");
+    assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "uncertain\n");
+    assert.deepEqual(after.structuredContent.records, []);
+  });
+}
+
+it("prunes unused runtimes while it runs and releases a retired worker's lease", { timeout: 60000 }, async t => {
+  const fixture = installation(t);
+  const cache = path.join(fixture.root, "cache");
+  const stale = Array.from({ length: 5 }, (_, index) => {
+    const directory = path.join(cache, createHash("sha256").update(`stale-${index}`).digest("hex"));
+    fs.mkdirSync(path.join(directory, "src"), { recursive: true });
+    const time = new Date(Date.now() - (index + 2) * 24 * 60 * 60 * 1000);
+    fs.utimesSync(directory, time, time);
+    return directory;
+  });
+  const until = async (predicate, details) => {
+    const deadline = Date.now() + 20000;
+    while (!predicate()) {
+      if (Date.now() > deadline) assert.fail(`Runtime cache did not settle: ${details()}`);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  };
+  const leases = () => fs.existsSync(path.join(cache, ".leases")) ? fs.readdirSync(path.join(cache, ".leases")) : [];
+  const runtimes = () => fs.readdirSync(cache).filter(name => /^[a-f0-9]{64}$/.test(name));
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RUNTIME_PRUNE_DELAY_MS: "100" });
+  assert.equal((await api.call()).structuredContent.version, "A");
+  const [initial] = runtimes().filter(name => !stale.includes(path.join(cache, name)));
+  await until(() => stale.filter(directory => fs.existsSync(directory)).length === 2, () => `${runtimes()} ${api.stderr()}`);
+  assert.deepEqual(stale.filter(directory => fs.existsSync(directory)), stale.slice(0, 2));
+  assert.deepEqual(leases().map(name => name.slice(0, 64)), [initial]);
+  fixture.update("B");
+  await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  const [updated] = runtimes().filter(name => name !== initial && !stale.includes(path.join(cache, name)));
+  await until(() => leases().length === 1 && leases()[0].startsWith(updated), () => `${leases()} ${api.stderr()}`);
+  assert.equal(fs.existsSync(path.join(cache, initial)), true);
+  assert.equal((await api.call()).structuredContent.version, "B");
+});
+
+it("retains pending deliveries and waits until their original result is confirmed", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  await api.call("add", {value:"pending-message"});
+  await api.call("hold");
+  fixture.update("B");
+  const deferred = await eventually(api.call, value => value.structuredContent.autoReload.reason?.includes("original reply"));
+  assert.equal(deferred.structuredContent.version, "A");
+  await api.call("release");
+  const after = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.deepEqual(after.structuredContent.records, ["pending-message"]);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "pending-message\n");
+});
+
+it("exits promptly once its MCP client closes stdin", async t => {
+  const fixture = installation(t);
+  const env = { ...process.env, CODEX_BRIDGE_RUNTIME_CACHE: path.join(fixture.root, "cache"), TEST_ENTRY: fixture.entry,
+    TEST_LEDGER: fixture.ledger, CODEX_HOME: path.join(fixture.root, ".codex") };
+  delete env.CODEX_BRIDGE_DESKTOP_TASKS;
+  const supervisor = spawn(process.execPath, [fixture.launcher], { env, windowsHide: true });
+  const closed = new Promise(resolve => supervisor.once("close", resolve));
+  t.after(async () => {
+    if (supervisor.exitCode === null && supervisor.signalCode === null) supervisor.kill();
+    await closed;
+    fixture.cleanup();
+  });
+  let output = "";
+  supervisor.stdout.on("data", data => { output += data; });
+  supervisor.stderr.resume();
+  supervisor.stdin.write(`${JSON.stringify({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"shutdown-test",version:"1"}}})}\n`);
+  const deadline = Date.now() + 12000;
+  while (!output.includes('"id":1') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.match(output, /"id":1/);
+  const started = performance.now();
+  supervisor.stdin.end();
+  assert.equal(await closed, 0);
+  const elapsed = Math.round(performance.now() - started);
+  assert.ok(elapsed < 4000, `The supervisor exited ${elapsed} ms after its client closed stdin`);
+});
+
+it("does not interrupt active calls and does not replay writes after a worker crash", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  const slow = api.call("slow", {value:"once"});
+  await new Promise(resolve => setTimeout(resolve, 30));
+  fixture.update("B");
+  assert.equal((await slow).structuredContent.version, "A");
+  await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  await assert.rejects(api.call("crash", {value:"uncertain"}), /not retried|may be unknown/);
+  await assert.rejects(api.call("add", {value:"must-not-send"}), /unknown/);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "once\nuncertain\n");
+});
+
+it("recovers a crashed native relay on its original MCP connection without replaying writes", async t => {
+  const fixture = installation(t, "native-relay-companion.mjs");
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RECOVERY_DELAY_MS: "200" });
+  const before = await api.call();
+  const status = () => api.call().catch(error => ({ error: error.message }));
+  await assert.rejects(api.call("crash", { value: "uncertain" }), (error) => {
+    assert.match(error.message, /not retried/);
+    assert.equal(error.data.diagnostic.code, "MCP_WORKER_EXITED");
+    assert.equal(error.data.diagnostic.deliveryState, "unknown");
+    assert.equal(error.data.diagnostic.retrySafe, false);
+    return true;
+  });
+  await assert.rejects(api.call("add", { value: "must-not-send" }), (error) => {
+    assert.match(error.message, /recovery is pending.*not sent/);
+    assert.equal(error.data.diagnostic.code, "MCP_WORKER_UNAVAILABLE");
+    assert.equal(error.data.diagnostic.deliveryState, "not_sent");
+    return true;
+  });
+  const after = await eventually(status, value => value.structuredContent?.autoReload.recoveries === 1, api.stderr);
+  assert.equal(after.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);
+  assert.notEqual(after.structuredContent.autoReload.workerPid, before.structuredContent.autoReload.workerPid);
+  assert.equal(processAlive(before.structuredContent.autoReload.workerPid), false);
+  await api.call("add", { value: "new-request" });
+  await assert.rejects(api.call("crash", { value: "second-uncertain" }), /not retried/);
+  const recovered = await eventually(status, value => value.structuredContent?.autoReload.recoveries === 2, api.stderr);
+  assert.equal(recovered.structuredContent.autoReload.recoveryAttempts, 2);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "uncertain\nnew-request\nsecond-uncertain\n");
+});
+
+it("bounds repeated native relay activation crashes with exponential backoff", { timeout: 25000 }, async t => {
+  const fixture = installation(t, "native-relay-companion.mjs");
+  const activations = path.join(fixture.root, "activations.txt");
+  const crashActivation = path.join(fixture.root, "crash-activation");
+  const api = await connect(t, fixture, {
+    CODEX_BRIDGE_RECOVERY_DELAY_MS: "100", TEST_ACTIVATIONS: activations, TEST_CRASH_ACTIVATION: crashActivation,
+  });
+  fs.writeFileSync(crashActivation, "1");
+  await assert.rejects(api.call("crash", { value: "once" }), /not retried/);
+  await eventually(async () => api.stderr(), value => value.includes("recovery limit reached"), api.stderr);
+  const times = fs.readFileSync(activations, "utf8").trim().split("\n").map(Number);
+  assert.equal(times.length, 6);
+  for (let index = 2; index < times.length; index++) {
+    assert.ok(times[index] - times[index - 1] >= 100 * 2 ** (index - 1), `Missing backoff at attempt ${index}`);
+  }
+  await assert.rejects(api.call("add", { value: "blocked" }), /recovery failed/);
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(fs.readFileSync(activations, "utf8").trim().split("\n").length, 6);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "once\n");
+});
+
+it("does not restart a native relay after its MCP client closes during recovery backoff", async t => {
+  const fixture = installation(t, "native-relay-companion.mjs");
+  const activations = path.join(fixture.root, "activations.txt");
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RECOVERY_DELAY_MS: "1000", TEST_ACTIVATIONS: activations });
+  await assert.rejects(api.call("crash", { value: "once" }), /not retried/);
+  await api.client.close();
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal(fs.readFileSync(activations, "utf8").trim().split("\n").length, 1);
+});
+
+it("rejects a changed native relay catalog before activation when the client cannot be told", async t => {
+  const fixture = installation(t, "native-relay-companion.mjs");
+  const activations = path.join(fixture.root, "activations.txt");
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RECOVERY_DELAY_MS: "300", TEST_ACTIVATIONS: activations, TEST_NO_LIST_CHANGED: "1" });
+  await assert.rejects(api.call("crash", { value: "once" }), /not retried/);
+  fixture.update("CHANGED_CATALOG");
+  await eventually(async () => api.stderr(), value => value.includes("replacement tool catalog requires an explicit client reconnect"), api.stderr);
+  assert.equal(fs.readFileSync(activations, "utf8").trim().split("\n").length, 1);
+  fixture.update("A");
+  const after = await eventually(() => api.call().catch(error => ({ error: error.message })), value => value.structuredContent?.autoReload.recoveries === 1, api.stderr);
+  assert.equal(after.structuredContent.autoReload.recoveryAttempts, 2);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "once\n");
+});
+
+it("keeps the old worker available when an updated release cannot initialize", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  await api.call("add", {value:"saved"});
+  fs.writeFileSync(path.join(fixture.root,"src",fixture.entry), "this is invalid JavaScript;");
+  const failed = await eventually(api.call, value => value.structuredContent.autoReload.reason?.includes("Update deferred"), api.stderr);
+  assert.equal(failed.structuredContent.version,"A");
+  fixture.update("C");
+  const after = await eventually(api.call, value => value.structuredContent.version === "C", api.stderr);
+  assert.deepEqual(after.structuredContent.records,["saved"]);
+});
+
+it("copies dependencies instead of sharing mutable installed files", t => {
+  const fixture = installation(t);
+  t.after(()=>fixture.cleanup());
+  const file = path.join(fixture.root,"node_modules","dependency.js");
+  fs.writeFileSync(file,"original");
+  const revision = sourceRevision(fixture.root);
+  const snapshot = createReleaseSnapshot(fixture.root,{cache:path.join(fixture.root,"cache"),expectedRevision:revision});
+  fs.writeFileSync(file,"changed");
+  assert.equal(fs.readFileSync(path.join(snapshot.directory,"node_modules","dependency.js"),"utf8"),"original");
+  assert.equal(fs.lstatSync(path.join(snapshot.directory,"node_modules")).isSymbolicLink(),false);
+});
+
+function countDependencyReads(action) {
+  const original = fs.readFileSync;
+  const originalOpen = fs.openSync;
+  let count = 0;
+  fs.readFileSync = (file, ...args) => {
+    if (typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`)) count++;
+    return original.call(fs, file, ...args);
+  };
+  fs.openSync = (file, ...args) => {
+    if (typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`)) count++;
+    return originalOpen.call(fs, file, ...args);
+  };
+  try { return { result: action(), count }; }
+  finally { fs.readFileSync = original; fs.openSync = originalOpen; }
+}
+
+it("reuses validated dependency digests without rereading unchanged content", t => {
+  const fixture = installation(t);
+  t.after(() => fixture.cleanup());
+  fs.writeFileSync(path.join(fixture.root, "node_modules", "dependency.js"), "original");
+  const options = { cache: path.join(fixture.root, "cache") };
+  const initial = createReleaseSnapshot(fixture.root, options);
+  const repeated = countDependencyReads(() => createReleaseSnapshot(fixture.root, options));
+  assert.equal(repeated.result.key, initial.key);
+  assert.equal(repeated.count, 0);
+});
+
+it("invalidates dependency digests for source edits additions and deletions", t => {
+  const fixture = installation(t);
+  t.after(() => fixture.cleanup());
+  const dependency = path.join(fixture.root, "node_modules", "dependency.js");
+  const added = path.join(fixture.root, "node_modules", "added.js");
+  const options = { cache: path.join(fixture.root, "cache") };
+  fs.writeFileSync(dependency, "original");
+  const initial = createReleaseSnapshot(fixture.root, options);
+  fs.writeFileSync(dependency, "modified");
+  const edited = createReleaseSnapshot(fixture.root, options);
+  assert.notEqual(edited.key, initial.key);
+  assert.equal(fs.readFileSync(path.join(edited.directory, "node_modules", "dependency.js"), "utf8"), "modified");
+  fs.writeFileSync(added, "added");
+  const expanded = createReleaseSnapshot(fixture.root, options);
+  assert.notEqual(expanded.key, edited.key);
+  fs.unlinkSync(added);
+  const reduced = createReleaseSnapshot(fixture.root, options);
+  assert.equal(reduced.key, edited.key);
+  assert.equal(fs.existsSync(path.join(reduced.directory, "node_modules", "added.js")), false);
+});
+
+it("rejects cached dependency corruption with unchanged size and restored mtime", async t => {
+  const fixture = installation(t);
+  t.after(() => fixture.cleanup());
+  fs.writeFileSync(path.join(fixture.root, "node_modules", "dependency.js"), "original");
+  const options = { cache: path.join(fixture.root, "cache") };
+  const initial = createReleaseSnapshot(fixture.root, options);
+  const cached = path.join(initial.directory, "node_modules", "dependency.js");
+  const fixedTime = 946684800;
+  fs.utimesSync(cached, fixedTime, fixedTime);
+  createReleaseSnapshot(fixture.root, options);
+  const before = fs.statSync(cached, { bigint: true });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  fs.writeFileSync(cached, "modified");
+  fs.utimesSync(cached, fixedTime, fixedTime);
+  const after = fs.statSync(cached, { bigint: true });
+  assert.equal(after.size, before.size);
+  assert.equal(after.mtimeNs, before.mtimeNs);
+  assert.notEqual(after.ctimeNs, before.ctimeNs);
+  assert.throws(() => createReleaseSnapshot(fixture.root, options), /immutable runtime failed integrity verification/);
+});
+
+it("rehashes dependencies when persisted digest metadata is malformed or unsafe", t => {
+  const fixture = installation(t);
+  t.after(() => fixture.cleanup());
+  fs.writeFileSync(path.join(fixture.root, "node_modules", "dependency.js"), "original");
+  const options = { cache: path.join(fixture.root, "cache") };
+  const initial = createReleaseSnapshot(fixture.root, options);
+  for (const malformed of ["json", "path", "hash"]) {
+    for (const name of fs.readdirSync(options.cache).filter(name => /^\.digests-.*\.json$/.test(name))) {
+      const file = path.join(options.cache, name);
+      const metadata = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (malformed === "path") metadata.files["../outside.js"] = Object.values(metadata.files)[0];
+      if (malformed === "hash") Object.values(metadata.files)[0].hash = [Object.values(metadata.files)[0].hash];
+      fs.writeFileSync(file, malformed === "json" ? "{" : JSON.stringify(metadata));
+    }
+    const repeated = countDependencyReads(() => createReleaseSnapshot(fixture.root, options));
+    assert.equal(repeated.result.key, initial.key);
+    assert.equal(repeated.count, 2, malformed);
+  }
+});
+
+it("publishes complete digest metadata during concurrent snapshot preparation", { timeout: 15000 }, async t => {
+  const fixture = installation(t);
+  t.after(() => fixture.cleanup());
+  fs.writeFileSync(path.join(fixture.root, "node_modules", "dependency.js"), "original");
+  const cache = path.join(fixture.root, "cache");
+  const script = `import { createReleaseSnapshot } from ${JSON.stringify(new URL("../src/release-snapshot.mjs", import.meta.url).href)}; process.stdout.write(JSON.stringify(createReleaseSnapshot(process.argv[1], {cache:process.argv[2]})));`;
+  const results = await Promise.allSettled(Array.from({ length: 3 }, () => new Promise((resolve, reject) => {
+    execFile(process.execPath, ["--input-type=module", "-e", script, fixture.root, cache], { timeout: 10000, windowsHide: true }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(JSON.parse(stdout));
+    });
+  })));
+  for (const result of results) assert.equal(result.status, "fulfilled", result.reason?.message);
+  assert.equal(new Set(results.map(result => result.value.key)).size, 1);
+  const repeated = countDependencyReads(() => createReleaseSnapshot(fixture.root, { cache }));
+  assert.equal(repeated.count, 0);
+  assert.equal(fs.readdirSync(cache).some(name => name.endsWith(".tmp") || name.startsWith(".preparing-")), false);
+});
+
+it("resumes the original worker if candidate state restoration fails", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  await api.call("add", {value:"saved"});
+  fixture.update("FAIL_RESTORE");
+  const failed = await eventually(api.call, value => value.structuredContent.autoReload.reason?.includes("Incompatible saved state"), api.stderr);
+  assert.equal(failed.structuredContent.version, "A");
+  assert.deepEqual(failed.structuredContent.records, ["saved"]);
+  await api.call("add", {value:"after-rollback"});
+  fixture.update("B");
+  const after = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.deepEqual(after.structuredContent.records, ["saved", "after-rollback"]);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "saved\nafter-rollback\n");
+});
+
+it("resolves cache parent aliases before launching an immutable worker", t => {
+  const fixture = installation(t);
+  t.after(() => fixture.cleanup());
+  const parent = path.join(fixture.root, "real-parent");
+  const alias = path.join(fixture.root, "parent-alias");
+  fs.mkdirSync(parent);
+  try { fs.symlinkSync(fs.realpathSync.native(parent), alias, process.platform === "win32" ? "junction" : "dir"); }
+  catch (error) { if (["EPERM", "EACCES"].includes(error.code)) return t.skip("Directory links are unavailable"); throw error; }
+  const snapshot = createReleaseSnapshot(fixture.root, {cache:path.join(alias,"cache")});
+  assert.equal(snapshot.directory, fs.realpathSync.native(snapshot.directory));
+  assert.equal(snapshot.directory.startsWith(fs.realpathSync.native(parent) + path.sep), true);
+});
+
+const REAL_ENTRIES = [["native-relay-companion.mjs", "native_relay_status"]];
+
+async function realWorker(t, entry, { prepare, env = {} } = {}) {
+  const fixture = installation(t, entry);
+  // Node 24.13.0 on Windows can abort in cpSync with a Unicode checkout path.
+  // Await the async copy before preparing or starting the same real fixture.
+  await fs.promises.cp(path.join(repository, "src"), path.join(fixture.root, "src"), {recursive:true});
+  fs.copyFileSync(path.join(repository,"package.json"),path.join(fixture.root,"package.json"));
+  await fs.promises.cp(path.join(repository,"node_modules"),path.join(fixture.root,"node_modules"),{recursive:true});
+  await prepare?.(fixture);
+  const prefix = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\codex-native-relay-supervisor-${randomUUID()}` : path.join("/tmp",`supervisor-${randomUUID()}.sock`);
+  const sockets = new Set();
+  const native = net.createServer(socket => { sockets.add(socket); socket.on("close",()=>sockets.delete(socket)); });
+  await new Promise(resolve=>native.listen(prefix,resolve));
+  t.after(async()=>{for(const socket of sockets) socket.destroy(); await new Promise(resolve=>native.close(resolve));});
+  // The installer prepares the immutable release before registering a client.
+  // Prewarming keeps this real-worker fixture faithful to that lifecycle while
+  // retaining the unchanged MCP initialization and reload deadlines.
+  createReleaseSnapshot(fixture.root,{cache:path.join(fixture.root,"cache")});
+  return { fixture, prefix, api: await connect(t,fixture,{
+    HOME: fixture.root, USERPROFILE: fixture.root, CODEX_HOME: path.join(fixture.root,".codex"), APPDATA:path.join(fixture.root,"Roaming"),
+    LOCALAPPDATA:path.join(fixture.root,"Local"), CODEX_BRIDGE_AUTOSTART:"0", CODEX_BRIDGE_DESKTOP_TASKS:"0",
+    CODEX_APP_SERVER_URL:"ws://127.0.0.1:9", CODEX_NATIVE_RELAY_SOCKET:`${prefix}-relay`, CODEX_APP_TOOLS_PIPE_PATH:prefix,
+    ANTIGRAVITY_CLI_BIN: path.join(fixture.root, "never-launch.exe"), ...env,
+  }) };
+}
+
+for (const [entry, statusName] of REAL_ENTRIES) {
+  it(`upgrades the real ${entry} without reconnecting its MCP client`, {timeout:180000}, async t => {
+    const { fixture, api } = await realWorker(t, entry);
+    const before=await api.call(statusName);
+    assert.equal(before.structuredContent.autoReload.enabled,true);
+    fs.appendFileSync(path.join(fixture.root,"src",entry),"\n");
+    const after=await eventually(()=>api.call(statusName),value=>value.structuredContent?.autoReload?.reloads === 1,api.stderr);
+    assert.equal(after.structuredContent.autoReload.supervisorPid,before.structuredContent.autoReload.supervisorPid);
+    assert.notEqual(after.structuredContent.autoReload.workerPid,before.structuredContent.autoReload.workerPid);
+    assert.equal(after.structuredContent.runtime.current,true);
+    assert.match(after.content[0].text, /desktop tasks:.*\(listening\)/);
+    assert.doesNotMatch(after.content[0].text, /remote Codex/);
+  });
+}
+
+for (const [entry, statusName] of REAL_ENTRIES) {
+  it(`exits the real ${entry} worker on its own when its supervisor is killed`, {timeout:180000}, async t => {
+    const { prefix, api } = await realWorker(t, entry);
+    const status = await api.call(statusName);
+    const { supervisorPid, workerPid } = status.structuredContent.autoReload;
+    assert.ok(processAlive(workerPid));
+    const relaySockets = entry === "native-relay-companion.mjs" && process.platform !== "win32" ? [`${prefix}-relay`] : [];
+    for (const socket of relaySockets) assert.equal(fs.existsSync(socket), true, socket);
+    process.kill(supervisorPid, "SIGKILL");
+    assert.deepEqual(await waitForExit([workerPid], 10000), [], `${entry} worker ${workerPid} outlived its killed supervisor\n${api.stderr()}`);
+    for (const socket of relaySockets) assert.equal(fs.existsSync(socket), false, socket);
+  });
+}
+
+it("runs when started through a symlinked installation directory", { skip: process.platform === "win32" && "directory symlinks need privileges on Windows" }, async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-alias-"));
+  try {
+    const alias = path.join(parent, "opt");
+    fs.symlinkSync(repository, alias);
+    const output = await new Promise((resolve, reject) => execFile(process.execPath, [path.join(alias, "src", "mcp-supervisor.mjs"), "native-relay-companion.mjs", "--version"], (error, stdout) => error ? reject(error) : resolve(stdout)));
+    assert.equal(output, `${JSON.parse(fs.readFileSync(path.join(repository, "package.json"), "utf8")).version}\n`);
+  } finally { fs.rmSync(parent, { recursive: true, force: true }); }
+});
+
+it("follows a Homebrew keg switch and survives removal of the old keg", { skip: process.platform === "win32" && "Homebrew kegs are POSIX-only" }, async t => {
+  const fixture = installation(t);
+  const brew = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-brew-")));
+  const keg = (version) => path.join(brew, "Cellar", "agents-bridge", version);
+  fs.mkdirSync(path.dirname(keg("1")), { recursive: true });
+  fs.cpSync(fixture.root, keg("1"), { recursive: true });
+  fs.mkdirSync(path.join(brew, "opt"));
+  fs.symlinkSync(path.join("..", "Cellar", "agents-bridge", "1"), path.join(brew, "opt", "agents-bridge"));
+  fs.writeFileSync(fixture.launcher, `import {runSupervisor} from ${JSON.stringify(new URL("../src/mcp-supervisor.mjs", import.meta.url).href)}; await runSupervisor("native-relay-companion.mjs", {root:${JSON.stringify(keg("1"))}});`);
+  t.after(() => fs.rmSync(brew, { recursive: true, force: true }));
+  const api = await connect(t, fixture);
+  const before = await api.call();
+  assert.equal(before.structuredContent.version, "A");
+  fs.cpSync(keg("1"), keg("2"), { recursive: true });
+  fs.writeFileSync(path.join(keg("2"), "src", "native-relay-companion.mjs"), workerSource.replace("const VERSION = 'A'", "const VERSION = 'B'"));
+  const link = path.join(brew, "opt", "agents-bridge");
+  fs.symlinkSync(path.join("..", "Cellar", "agents-bridge", "2"), `${link}.next`);
+  fs.renameSync(`${link}.next`, link);
+  fs.rmSync(keg("1"), { recursive: true, force: true });
+  const after = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.equal(after.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);
+  assert.equal(after.structuredContent.autoReload.reloads, 1);
+});
+
+it("keeps forking workers after Homebrew replaces its Node.js keg", { skip: process.platform === "win32" && "Homebrew kegs are POSIX-only", timeout: 60000 }, async t => {
+  const fixture = installation(t);
+  const brew = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-node-keg-")));
+  t.after(() => fs.rmSync(brew, { recursive: true, force: true }));
+  const nodeKeg = (version) => path.join(brew, "Cellar", "node", version);
+  for (const version of ["1", "2"]) {
+    fs.mkdirSync(path.join(nodeKeg(version), "bin"), { recursive: true });
+    fs.copyFileSync(fs.realpathSync.native(process.execPath), path.join(nodeKeg(version), "bin", "node"), fs.constants.COPYFILE_FICLONE);
+    fs.chmodSync(path.join(nodeKeg(version), "bin", "node"), 0o755);
+  }
+  fs.mkdirSync(path.join(brew, "opt"));
+  const alias = path.join(brew, "opt", "node");
+  fs.symlinkSync(path.join("..", "Cellar", "node", "1"), alias);
+  const api = await connect(t, { ...fixture, node: path.join(alias, "bin", "node") });
+  const before = await api.call();
+  fs.symlinkSync(path.join("..", "Cellar", "node", "2"), `${alias}.next`);
+  fs.renameSync(`${alias}.next`, alias);
+  fs.rmSync(nodeKeg("1"), { recursive: true, force: true });
+  fixture.update("B");
+  const after = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.equal(after.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);
+  assert.equal(after.structuredContent.autoReload.reloads, 1);
+});
+
+it("prepares a runtime off the main thread with the same result and a held lease", async t => {
+  const fixture = installation(t);
+  t.after(() => fixture.cleanup());
+  const cache = path.join(fixture.root, "cache");
+  let ticks = 0;
+  const ticker = setInterval(() => { ticks++; }, 1);
+  const prepared = await prepareReleaseSnapshot(fixture.root, { cache, lease: true });
+  clearInterval(ticker);
+  t.after(() => prepared.lease.release());
+  const direct = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(prepared.directory, direct.directory);
+  assert.equal(prepared.revision, direct.revision);
+  assert.equal(prepared.key, direct.key);
+  assert.equal(direct.copy, "reused");
+  assert.ok(fs.existsSync(prepared.lease.file));
+  assert.ok(ticks > 0, "the main thread kept running during preparation");
+  await assert.rejects(prepareReleaseSnapshot(path.join(fixture.root, "missing"), { cache }), /ENOENT/);
+});
