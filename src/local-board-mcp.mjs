@@ -22,13 +22,15 @@ export const LOCAL_BOARD_TOOLS = Object.freeze([
   "list_board_entries",
   "resolve_board_unknown",
   "cancel_board_task",
+  "get_board_overview",
+  "close_board_group",
 ]);
 
 const endpointSchema = z.object({
-  agentId: z.string().min(1).max(64),
-  sessionId: z.string().min(1).max(256).optional(),
-  taskId: z.string().min(1).max(256).optional(),
-  cwd: z.string().min(1),
+  agentId: z.string().min(1).max(64).describe("Agent that owns this endpoint."),
+  sessionId: z.string().min(1).max(256).optional().describe("Exact native session identifier."),
+  taskId: z.string().min(1).max(256).optional().describe("Stable Claude Desktop task identifier, when available."),
+  cwd: z.string().min(1).describe("Absolute working directory of this endpoint."),
 });
 
 export function registerLocalBoardTools(register, { env = process.env, call = callBackgroundRelay, resolveOrigin = null } = {}) {
@@ -98,7 +100,10 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
     "List local sessions and board cursors",
     "Discover live or dormant sessions across registered local agents alongside per-session FIFO queue cursors.",
     {
-      cwd: z.string().min(1).optional().describe("Optional absolute project path filter."),
+      cwd: z.string().min(1).optional().describe("Absolute project path; includes registered worktrees of the same repository."),
+      limit: z.number().int().min(1).max(1000).optional().describe("Maximum sessions and cursors per list (default 50)."),
+      includeStopped: z.boolean().optional().describe("Include stopped sessions. Defaults to true when filtering by cwd."),
+      authorizedOnly: z.boolean().optional().describe("Limit discovery to projects allowed by local policy (default true)."),
       agentId: z.string().min(1).max(64).optional().describe("Optional agentId filter."),
     },
     true,
@@ -108,7 +113,7 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
   wrap(
     "send_board_task",
     "Queue task on persistent local board",
-    "Enqueue work to any local Desktop or CLI agent. Busy or dormant targets queue safely without errors and automatically send completion callbacks back to replyTo.",
+    "Enqueue work to any local Desktop or CLI agent. Busy or dormant targets queue safely. For completion callbacks pass your own agentId, sessionId and cwd in replyTo when the caller cannot be inferred.",
     {
       agentId: z.string().min(1).max(64).describe("Target logical agentId (e.g. claude-desktop, codex-desktop, or custom CLI agent)."),
       sessionId: z.string().min(1).max(256).optional().describe("Exact target session/thread/conversation ID when addressing a stateful session."),
@@ -132,7 +137,7 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
       let callbackWarning = null;
       if (args.replyTo?.sessionId && args.notifyOnFinish !== false) {
         let sessionsRes = null;
-        try { sessionsRes = await call("board_sessions", { agentId: args.replyTo.agentId }, { env, timeoutMs: 2000 }); } catch {}
+        try { sessionsRes = await call("board_sessions", { agentId: args.replyTo.agentId, cwd: args.replyTo.cwd }, { env, timeoutMs: 2000 }); } catch {}
         if (Array.isArray(sessionsRes?.sessions)) {
           const live = sessionsRes.sessions.filter(s => s && s.state !== "stopped");
           const exact = live.find(s => s.sessionId === args.replyTo.sessionId);
@@ -164,7 +169,7 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
         { env, timeoutMs: 15000 },
       );
       if (args.notifyOnFinish !== false && !replyTo) {
-        callbackWarning = "Caller session could not be auto-detected for replyTo, so notifyOnFinish was disabled. Call list_board_sessions to get your current sessionId (and taskId for Claude Desktop) and pass replyTo explicitly instead of creating hourly CronCreate polling timers.";
+        callbackWarning = "Caller session could not be auto-detected for replyTo, so notifyOnFinish was disabled. Read this task with read_board_delivery using its requestId. For future tasks, use list_board_sessions and pass replyTo with your own agentId, sessionId and cwd (plus taskId for Claude Desktop).";
       }
       if (callbackWarning && res && typeof res === "object") {
         return { ...res, callbackWarning };
@@ -192,6 +197,8 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
     "List entries on the persistent local message board filtered by taskGroupId, sessionKey, agentId, or status.",
     {
       taskGroupId: z.string().uuid().optional().describe("Only entries of this task group."),
+      sinceSeq: z.number().int().min(0).optional().describe("Return only entries whose sequence number is greater than this cursor."),
+      compact: z.boolean().optional().describe("Return receipt identifiers and states without prompts, output or internal hashes."),
       sessionKey: z.string().min(1).optional().describe("Only entries queued for this board session key."),
       agentId: z.string().min(1).max(64).optional().describe("Only entries addressed to this agentId."),
       status: z.string().min(1).optional().describe("Only entries in this status (queued, accepted, completed, paused, ...)."),
@@ -199,6 +206,24 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
     },
     true,
     (args) => call("board_list", args, { env, timeoutMs: 10000 }),
+  );
+
+  wrap(
+    "get_board_overview", "Read local board overview",
+    "Read deterministic group summaries, current participant progress and ranked items requiring attention.",
+    {
+      taskGroupId: z.string().uuid().optional().describe("Only show this task group."),
+      includeDone: z.boolean().optional().describe("Include groups explicitly closed by the coordinator (default false)."),
+      maxGroups: z.number().int().min(1).max(200).optional().describe("Maximum number of groups to show (default 50)."),
+    }, true, args => call("board_overview", args, { env, timeoutMs: 10000 }),
+  );
+  wrap(
+    "close_board_group", "Close local board group",
+    "Mark a task group done and stop its stall alerts. Enqueuing another task in the group reopens it.",
+    {
+      taskGroupId: z.string().uuid().describe("Exact UUID of the task group to close."),
+      note: z.string().max(1024).optional().describe("Optional short completion note to retain with the group."),
+    }, false, args => call("board_close_group", args, { env, timeoutMs: 10000 }),
   );
 
   wrap(
@@ -358,6 +383,7 @@ if (isMainModule(process.argv[1], import.meta.url)) {
         "3. notifyOnFinish defaults to true and automatically delivers terminal replies, errors, or action-required callbacks (needs_attention, permission_required, interrupted, not_started) back to replyTo, so cron schedules or polling timers are not needed. Do not use Computer Use (cua) or GUI automation to inspect or drive another Desktop app; the board and its callbacks are the supported channel to other agents.",
         "4. When the user has already approved execution, state that explicit user authorization clearly in the prompt so the receiving agent does not pause for redundant confirmation. When acting as a recipient that lacks authorization or needs human input, start your reply with [NEED_HUMAN] or [NEED_INPUT] and stop.",
         "5. When you receive a needs_attention, permission_required, interrupted, or not_started callback, surface it to the user right away (clarifying whether the target has not started, paused for permission, or was interrupted).",
+        "Use get_board_overview to recover context and inspect stalls. Close finished groups with close_board_group. If caller discovery fails, set replyTo to your own endpoint.",
         "6. Keep requestId unchanged on retries; always inspect unknown deliveries with read_board_delivery before calling resolve_board_unknown.",
       ].join(" "),
     },

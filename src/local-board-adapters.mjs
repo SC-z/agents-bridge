@@ -8,6 +8,7 @@ import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { captureCodexRolloutWatermark, readCodexNativeTurnResponse } from "./codex-native-response.mjs";
 import { NativeDesktopRelay, desktopTaskSocketPath } from "./native-relay.mjs";
 import { PeerEndpoint, listClaudeSessions } from "./peer-protocol.mjs";
+import { repositoryBinding } from "./project-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 
 const MAX_CAPTURE_BYTES = 256 * 1024;
@@ -22,6 +23,26 @@ function sameDirectory(left, right) {
   } catch {
     return false;
   }
+}
+
+// Discovery may span registered worktrees. Dispatch retains exact checkout matching.
+export function directoryMatcher(cwd) {
+  const matches = new Map();
+  let source;
+  return candidate => {
+    if (!cwd) return true;
+    if (matches.has(candidate)) return matches.get(candidate);
+    let match = sameDirectory(cwd, candidate);
+    if (!match && typeof candidate === "string" && path.isAbsolute(candidate)) {
+      if (source === undefined) source = repositoryBinding(cwd);
+      if (source) {
+        const other = repositoryBinding(candidate);
+        match = other?.common.identity === source.common.identity && other.common.path === source.common.path && other.top.path !== source.top.path;
+      }
+    }
+    matches.set(candidate, match);
+    return match;
+  };
 }
 
 export function classifyRuntimeFailure(error) {
@@ -103,13 +124,14 @@ export function createCodexDesktopAdapter(descriptor, {
     try {
       const [projectsRes, threadsRes] = await Promise.all([callDesktop("list_projects", {}), callDesktop("list_threads", { limit: 50 })]);
       const projects = Array.isArray(projectsRes?.result?.projects) ? projectsRes.result.projects : [];
-      const matchingProjectIds = new Set(projects.filter(p => !cwd || sameDirectory(p.path, cwd)).map(p => p.projectId));
+      const matches = directoryMatcher(cwd);
+      const matchingProjectIds = new Set(projects.filter(p => matches(p.path)).map(p => p.projectId));
       const seen = new Set();
       const rows = [];
       for (const thread of [...(threadsRes?.result?.pinnedThreads ?? []), ...(threadsRes?.result?.threads ?? [])]) {
         if (!thread?.id || seen.has(thread.id) || thread.hostId !== "local") continue;
-        if (cwd && !sameDirectory(thread.cwd, cwd)) continue;
-        if (thread.projectId && matchingProjectIds.size && !matchingProjectIds.has(thread.projectId)) continue;
+        if (!matches(thread.cwd)) continue;
+        if (thread.projectId && matchingProjectIds.size && !matchingProjectIds.has(thread.projectId) && (!cwd || projects.some(p => p.projectId === thread.projectId))) continue;
         seen.add(thread.id);
         const mapped = mapCodexThreadState(thread.status);
         rows.push({ agentId: descriptor.agentId, sessionId: thread.id, title: thread.title ?? null, cwd: thread.cwd, state: mapped.state, pauseCode: mapped.pauseCode, nativeUiVisible: true });
@@ -158,9 +180,15 @@ export function createCodexDesktopAdapter(descriptor, {
     const thread = res?.result?.thread;
     const mapped = mapCodexThreadState(thread?.status);
     if (mapped.state === "paused") return { status: "paused", pauseCode: mapped.pauseCode, reason: "Codex Desktop is waiting for user approval or input" };
-    if (mapped.state === "working") return RUNNING;
     const receipt = entry.adapterReceipt ?? {};
     const latest = (Array.isArray(res?.result?.turns) ? res.result.turns : [])[0] ?? null;
+    if (mapped.state === "working") {
+      if (!latest || latest.id === receipt.previousTurnId) return RUNNING;
+      const phase = latest.items?.at(-1)?.type ?? latest.status;
+      const timestamp = latest?.updatedAt ?? thread?.updatedAt;
+      const lastActivityAt = typeof timestamp === "number" && timestamp < 1e11 ? timestamp * 1000 : timestamp;
+      return phase ? { status: "running", progress: { phase, lastActivityAt } } : RUNNING;
+    }
     const rolloutText = (turnId) => {
       if (receipt.watermark?.status !== "available") return "";
       try {
@@ -218,12 +246,12 @@ export function createClaudeDesktopAdapter(descriptor, {
     return peer;
   };
 
-  const liveSessions = cwd => listSessionsFn().filter(s => s.alive && s.entrypoint === "claude-desktop" && (!cwd || sameDirectory(s.cwd, cwd)));
+  const liveSessions = () => listSessionsFn().filter(s => s.alive && s.entrypoint === "claude-desktop");
 
   const taskIdOf = (match) => match.desktop?.taskId ?? match.session.hostSessionId ?? null;
 
   const matchLiveSession = (target) => {
-    const allLive = liveSessions(target.cwd).map(session => ({ session, desktop: context(session) }));
+    const allLive = liveSessions().filter(s => !target.cwd || sameDirectory(s.cwd, target.cwd)).map(session => ({ session, desktop: context(session) }));
     if (target.sessionId) {
       const exact = allLive.filter(m => m.session.sessionId === target.sessionId && (!target.taskId || taskIdOf(m) === target.taskId));
       if (exact.length > 0) return exact[0];
@@ -244,7 +272,8 @@ export function createClaudeDesktopAdapter(descriptor, {
   const listSessions = async (cwd) => {
     const rows = [];
     const liveTaskIds = new Set();
-    for (const session of liveSessions(cwd)) {
+    const matches = directoryMatcher(cwd);
+    for (const session of liveSessions().filter(s => matches(s.cwd))) {
       const desktop = context(session);
       const taskId = desktop?.taskId ?? session.hostSessionId ?? null;
       if (taskId) liveTaskIds.add(taskId);
@@ -253,7 +282,7 @@ export function createClaudeDesktopAdapter(descriptor, {
     }
     try {
       for (const task of readTasksFn()) {
-        if (task.isArchived !== false || liveTaskIds.has(task.taskId) || (cwd && !sameDirectory(task.cwd, cwd))) continue;
+        if (task.isArchived !== false || liveTaskIds.has(task.taskId) || !matches(task.cwd)) continue;
         rows.push({ agentId: descriptor.agentId, sessionId: task.cliSessionId, taskId: task.taskId, title: task.title ?? null, cwd: task.cwd, state: "stopped", nativeUiVisible: true });
       }
     } catch {}
@@ -294,7 +323,7 @@ export function createClaudeDesktopAdapter(descriptor, {
     if (receipt.status === "send_failed") {
       return { status: "failed", deliveryState: "not_sent", diagnostic: { code: receipt.reasonCode ?? "CLAUDE_SEND_FAILED", reason: receipt.reason ?? "Claude Desktop send failed" } };
     }
-    return RUNNING;
+    return { status: "running", progress: { phase: receipt.status, lastActivityAt: receipt.sentAt } };
   };
 
   const dispose = async () => {
@@ -314,8 +343,9 @@ export function createAntigravityDesktopAdapter(descriptor, {
 } = {}) {
   const listSessions = async (cwd) => {
     try {
-      return (await listConversations({ surface: "desktop", limit: 200 }))
-        .filter(row => !cwd || sameDirectory(row.cwd, cwd))
+      const matches = directoryMatcher(cwd);
+      return (await listConversations({ surface: "desktop", limit: 1000 }))
+        .filter(row => matches(row.cwd))
         .map(row => ({ agentId: descriptor.agentId, sessionId: row.conversationId, title: row.title ?? null, cwd: row.cwd,
           state: row.status === "CASCADE_RUN_STATUS_IDLE" ? "waiting" : "working", nativeUiVisible: true }));
     } catch {

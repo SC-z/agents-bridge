@@ -1,3 +1,4 @@
+import { createClaudeDesktopAdapter } from "../src/local-board-adapters.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -248,4 +249,20 @@ test("revocation retains saved denials when the common Git directory is corrupt"
   assert.match(f.scope.status().warnings.join(" "), /discovery failed/);
   fs.renameSync(path.join(worktree, ".git"), path.join(f.root, "saved-worktree-pointer"));
   assert.equal(f.scope.allows(worktree), false);
+});
+
+test("session discovery includes a registered sibling checkout and dispatch keeps the exact checkout", async t => {
+  const f = fixture(t);
+  const { main, worktree } = repo(f);
+  f.edit("allow-project", main);
+  const sessions = [{ sessionId: "sibling", cwd: worktree }, { sessionId: "other", cwd: f.root }]
+    .map(row => ({ ...row, alive: true, entrypoint: "claude-desktop" }));
+  const adapter = createClaudeDesktopAdapter({ agentId: "claude-desktop" }, {
+    listSessionsFn: () => sessions, readContextFn: () => null, readTasksFn: () => [], readInboundFn: () => null,
+  });
+  const matches = await adapter.listSessions(main);
+  assert.deepEqual(matches.map(row => row.sessionId), ["sibling"]);
+  assert.equal(f.scope.allows(matches[0].cwd), true);
+  assert.equal((await adapter.probeSessionState({ sessionId: "sibling", cwd: main })).state, "stopped");
+  assert.equal((await adapter.probeSessionState({ sessionId: "sibling", cwd: worktree })).state, "waiting");
 });

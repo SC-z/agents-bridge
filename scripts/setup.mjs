@@ -3,13 +3,15 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { configureRelay, privateRelayDirectory, readRelayConfiguration, relayPaths } from "../src/background-relay-config.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { isMainModule, stableNodeBin } from "../src/install-paths.mjs";
 import { hasCodexDesktopApp, resolveCodexDesktopNodeBin } from "../src/platform.mjs";
-import { editProjectGrant, updateProjectPolicy } from "../src/project-policy.mjs";
+import { assertPrivateRelayFile } from "../src/background-relay-storage.mjs";
+import { editProjectGrant, readRegularConfigFile, updateProjectPolicy } from "../src/project-policy.mjs";
 import { installBackgroundRelay } from "./install-background-relay.mjs";
 
 const VERSION = "2.7.4";
@@ -364,6 +366,26 @@ export async function runSetup({
   };
 }
 
+function printBoardStatus() {
+  const file = path.join(relayPaths().root, "board", "overview.json");
+  if (!fs.existsSync(path.dirname(file)) || !assertPrivateRelayFile(file, { missing: true })) {
+    process.stdout.write("No board overview has been recorded yet.\n");
+    return;
+  }
+  const { schemaVersion, updatedAt, summary, attention, groups } = JSON.parse(readRegularConfigFile(file, { maxBytes: 4 * 1024 * 1024, label: "Board overview" }));
+  if (schemaVersion !== 1 || !summary || !Array.isArray(attention) || !Array.isArray(groups)) throw new Error("Unsupported board overview");
+  const lines = [`Board as of ${updatedAt} | ${summary.openGroups} open groups | ${summary.activeTasks} active tasks | ${summary.attentionCount} attention`];
+  for (const item of attention.slice(0, 10)) lines.push(`[${item.severity}] #${item.seq} ${item.summary} — ${item.actionHint}`);
+  const open = groups.filter(group => group.state !== "done");
+  for (const group of open.slice(0, 10)) {
+    lines.push(`[${group.state}] ${group.taskGroupId}  ${group.goal}`);
+    for (const member of Object.values(group.participants)) lines.push(`  ${member.agentId} ${member.sessionId ?? "stateless"}  ${member.state}  ${member.now}`);
+  }
+  if (attention.length > 10 || open.length > 10) lines.push("Use get_board_overview to inspect more groups or alerts.");
+  const printable = lines.map(line => stripVTControlCharacters(line).replace(/[\u0000-\u001f\u007f-\u009f]/g, " "));
+  process.stdout.write(printable.join("\n") + "\n");
+}
+
 function parseArgs(argv) {
   const opts = { check: false, dryRun: false, json: false, skipRelay: false, help: false, allow: [], allowParent: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -404,17 +426,22 @@ function printSummary(result) {
 if (isMainModule(process.argv[1], import.meta.url)) {
   exitForVersionRequest(import.meta.url);
   try {
-    const opts = parseArgs(process.argv.slice(2));
-    if (opts.help) {
-      process.stdout.write(
-        "Usage: agents-bridge [--check|--dry-run] [--json] [--allow <dir>] [--allow-parent <dir>] [--skip-relay]\n",
-      );
-      process.exit(0);
+    if (process.argv[2] === "status") {
+      if (process.argv.length !== 3) throw new Error("Usage: agents-bridge status");
+      printBoardStatus();
+    } else {
+      const opts = parseArgs(process.argv.slice(2));
+      if (opts.help) {
+        process.stdout.write(
+          "Usage: agents-bridge [--check|--dry-run] [--json] [--allow <dir>] [--allow-parent <dir>] [--skip-relay]\n       agents-bridge status\n",
+        );
+        process.exit(0);
+      }
+      const result = await runSetup(opts);
+      if (opts.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      else printSummary(result);
+      if (!result.ok) process.exitCode = 1;
     }
-    const result = await runSetup(opts);
-    if (opts.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    else printSummary(result);
-    if (!result.ok) process.exitCode = 1;
   } catch (error) {
     process.stderr.write(`${error?.message ?? error}\n`);
     process.exitCode = 2;

@@ -89,7 +89,7 @@ describe("local board tool contract", async () => {
 
   it("marks only the inspection tools read-only", () => {
     const readOnly = tools.filter((t) => t.annotations.readOnlyHint).map((t) => t.name).sort();
-    assert.deepEqual(readOnly, ["list_board_entries", "list_board_sessions", "list_local_agents", "read_board_delivery"]);
+    assert.deepEqual(readOnly, ["get_board_overview", "list_board_entries", "list_board_sessions", "list_local_agents", "read_board_delivery"]);
   });
 
   it("requires a UUID requestId, an absolute-path cwd and a prompt to queue a task", () => {

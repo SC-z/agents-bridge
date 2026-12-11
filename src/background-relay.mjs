@@ -11,7 +11,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID, canStartBackgroundWorker, privateRelayDi
 import { RELAY_FRAME_LIMIT, RELAY_REPLY_LIMIT, validRelayHello, relayChallenge, verifyRelayOperation, relayResponse } from "./background-relay-protocol.mjs";
 import { assertPrivateRelayFile, assertPrivateRelayFiles } from "./background-relay-storage.mjs";
 import { LocalAgentRegistry, agentsConfigPath } from "./local-agent-registry.mjs";
-import { createDefaultAdapterFactories } from "./local-board-adapters.mjs";
+import { createDefaultAdapterFactories, directoryMatcher } from "./local-board-adapters.mjs";
 import { LocalBoardDispatcher } from "./local-board-dispatcher.mjs";
 import { BOARD_TERMINAL_STATUSES, LocalBoardStore } from "./local-board-store.mjs";
 
@@ -74,10 +74,11 @@ export class BackgroundRelay {
       store: this.boardStore,
       registry: this.agentRegistry,
       scope: this.scope,
-      onStuckNotice: (entry) => {
+      logger: message => process.stderr.write("[board] " + message + "\n"),
+      onStuckNotice: (entry, _probe, alert) => {
         if (process.platform !== "darwin" || this.env.AGENT_BRIDGE_DESKTOP_ALERTS === "0" || this.env.NODE_TEST_CONTEXT || this.env.CODEX_BRIDGE_TEST) return;
         const title = "Agent Bridge: Action Required";
-        const body = `Notice #${entry.seq} target session is offline (${entry.target.agentId}); inspect the session or local board.`;
+        const body = entry.kind + " #" + entry.seq + " (" + entry.target.agentId + ") " + (alert?.actionHint ?? "Inspect the local board.");
         execFile("osascript", ["-e", "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run", body, title], { timeout: 3000 }, () => {});
       },
     });
@@ -255,10 +256,35 @@ export class BackgroundRelay {
         if (!adapter?.listSessions) return [];
         try { return await adapter.listSessions(params.cwd ?? null); } catch { return []; }
       }));
-      return { sessions: discovered.flat(), boardCursors: this.boardStore.listSessions() };
+      const limit = params.limit ?? 50;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw relayFailure("BOARD_REQUEST_INVALID", "Session limit must be between 1 and 1000");
+      const includeStopped = params.includeStopped ?? Boolean(params.cwd);
+      const authorizedOnly = params.authorizedOnly !== false || actor.kind !== "local-client";
+      const allowed = new Map();
+      const matches = directoryMatcher(params.cwd);
+      const visible = row => {
+        if ((params.agentId && params.agentId !== row.agentId) || !matches(row.cwd) || (!includeStopped && (row.state ?? row.sessionState) === "stopped")) return false;
+        if (!authorizedOnly) return true;
+        if (!allowed.has(row.cwd)) {
+          try {
+            const binding = this.scope.capture(row.cwd);
+            allowed.set(row.cwd, actor.kind === "local-client" || (binding.identity === actor.binding.identity && binding.path === actor.binding.path));
+          } catch { allowed.set(row.cwd, false); }
+        }
+        return allowed.get(row.cwd);
+      };
+      return { sessions: discovered.flat().filter(visible).slice(0, limit), boardCursors: this.boardStore.listSessions().filter(visible).slice(0, limit) };
+    }
+    if (request.method === "board_overview" || request.method === "board_close_group") {
+      if (actor.kind !== "local-client") throw relayFailure("WORKER_METHOD_NOT_ALLOWED", "Group management and overview require a local board client");
+      if (params.taskGroupId !== undefined && !RELAY_UUID.test(params.taskGroupId)) throw relayFailure("BOARD_REQUEST_INVALID", "taskGroupId must be a UUID");
+      if (request.method === "board_close_group") return this.boardStore.closeGroup(params.taskGroupId, { note: params.note });
+      const maxGroups = params.maxGroups ?? 50;
+      if (!Number.isSafeInteger(maxGroups) || maxGroups < 1 || maxGroups > 200) throw relayFailure("BOARD_REQUEST_INVALID", "maxGroups must be between 1 and 200");
+      return this.boardDispatcher.narrator.overview({ taskGroupId: params.taskGroupId, includeDone: params.includeDone, maxGroups });
     }
     if (request.method === "board_list") {
-      return { entries: this.boardStore.listEntries({ taskGroupId: params.taskGroupId, sessionKey: params.sessionKey, agentId: params.agentId, status: params.status, limit: params.limit ?? 50 }) };
+      return { entries: this.boardStore.listEntries({ taskGroupId: params.taskGroupId, sessionKey: params.sessionKey, agentId: params.agentId, status: params.status, limit: params.limit ?? 50, sinceSeq: params.sinceSeq, compact: params.compact }) };
     }
     if (request.method === "board_read") {
       if (params.requestId !== undefined) {

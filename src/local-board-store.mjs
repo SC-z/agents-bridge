@@ -122,18 +122,21 @@ export class LocalBoardStore {
     this.entries = new Map();
     this.requestIndex = new Map();
     this.sessions = new Map();
+    this.groups = new Map();
+    this.progress = new Map();
     this.quarantined = [];
     this.skippedFutureEntries = [];
   }
 
   #write(entry, durable = true) {
     writeRelayJson(path.join(this.entriesDir, `${entry.seq}.json`), entry, { durable });
+    this.onTransition?.();
   }
 
-  // Session cursors and nextSeq are re-derived from entries on startup, so state.json needs no fsync.
-  #saveState() {
+  // Cursors and open groups can be rebuilt from entries. Explicit group closures need a durable write.
+  #saveState(durable = false) {
     const sessions = Object.fromEntries([...this.sessions].sort(([a], [b]) => a.localeCompare(b)));
-    writeRelayJson(this.stateFile, { schemaVersion: 1, nextSeq: this.nextSeq, sessions, updatedAt: this.now() }, { durable: false });
+    writeRelayJson(this.stateFile, { schemaVersion: 1, nextSeq: this.nextSeq, sessions, groups: Object.fromEntries(this.groups), updatedAt: this.now() }, { durable });
   }
 
   #session(sessionKey, target) {
@@ -175,6 +178,8 @@ export class LocalBoardStore {
     this.entries.clear();
     this.requestIndex.clear();
     this.sessions.clear();
+    this.groups.clear();
+    this.progress.clear();
     this.quarantined = [];
     this.skippedFutureEntries = [];
     this.nextSeq = 1;
@@ -184,7 +189,7 @@ export class LocalBoardStore {
       let state;
       try { state = JSON.parse(raw); } catch { state = undefined; }
       if (state === undefined) {
-        // state.json is written without fsync and everything in it is rebuilt from entries below.
+        // Rebuild recoverable metadata from receipts and keep the corrupt state for inspection.
         fs.renameSync(this.stateFile, `${this.stateFile}.corrupt`);
         this.quarantined.push("state.json");
       } else {
@@ -192,10 +197,14 @@ export class LocalBoardStore {
           throw fail("BOARD_STATE_INVALID", "Local board state has unsupported schema");
         }
         this.nextSeq = state.nextSeq;
+        for (const [id, group] of Object.entries(state.groups ?? {})) {
+          if (RELAY_UUID.test(id) && group?.taskGroupId === id && ["open", "done"].includes(group.status)) this.groups.set(id, group);
+        }
         for (const [key, { state: _legacyTypo, ...session }] of Object.entries(state.sessions ?? {})) this.sessions.set(key, session);
       }
     }
 
+    const savedNextSeq = this.nextSeq;
     const files = fs.readdirSync(this.entriesDir).filter(name => /^\d+\.json$/.test(name)).sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
     for (const name of files) {
       const file = path.join(this.entriesDir, name);
@@ -226,6 +235,7 @@ export class LocalBoardStore {
       session.lastEnqueuedSeq = Math.max(session.lastEnqueuedSeq ?? 0, entry.seq);
       if (entry.status === "accepted" || entry.deliveryState === "sent") session.lastDeliveredSeq = Math.max(session.lastDeliveredSeq ?? 0, entry.seq);
       if (entry.status === "completed") session.lastAckedSeq = Math.max(session.lastAckedSeq ?? 0, entry.seq);
+      if (entry.kind === "task" && (!this.groups.has(entry.taskGroupId) || entry.seq >= savedNextSeq)) this.#openGroup(entry);
       this.entries.set(entry.seq, entry);
       this.requestIndex.set(entry.requestId, entry.seq);
     }
@@ -242,6 +252,7 @@ export class LocalBoardStore {
       if (!BOARD_TERMINAL_STATUSES.has(entry.status) || blocksSession(entry) || pending.has(entry.seq)) continue;
       try { fs.unlinkSync(path.join(this.entriesDir, `${entry.seq}.json`)); } catch (error) { if (error.code !== "ENOENT") throw error; }
       this.entries.delete(entry.seq);
+      this.progress.delete(entry.seq);
       this.requestIndex.delete(entry.requestId);
     }
     this.#saveState();
@@ -304,12 +315,53 @@ export class LocalBoardStore {
     };
     this.#write(entry);
     this.entries.set(seq, entry);
+    if (kind === "task") this.#openGroup(entry);
     this.requestIndex.set(requestId, seq);
     const session = this.#session(sessionKey, normalizedTarget);
     session.lastEnqueuedSeq = Math.max(session.lastEnqueuedSeq, seq);
     session.updatedAt = createdAt;
     this.#saveState();
     return { entry: structuredClone(entry), duplicate: false };
+  }
+
+  #openGroup(entry) {
+    const previous = this.groups.get(entry.taskGroupId);
+    this.groups.set(entry.taskGroupId, { taskGroupId: entry.taskGroupId, goal: previous?.goal ?? entry.prompt.trim().replace(/\s+/g, " ").slice(0, 160),
+      status: "open", closedAt: null, closeNote: null, updatedAt: entry.createdAt });
+  }
+
+  listGroups() {
+    return [...this.groups.values()].map(group => ({ ...group }));
+  }
+
+  closeGroup(taskGroupId, { note = "" } = {}) {
+    const group = this.groups.get(taskGroupId);
+    if (!group) throw fail("BOARD_GROUP_NOT_FOUND", "No board group exists for this taskGroupId");
+    if (typeof note !== "string" || note.length > 1024) throw fail("BOARD_REQUEST_INVALID", "Group close note must fit in 1024 characters");
+    if (group.status !== "done") {
+      const at = this.now();
+      const closed = { ...group, status: "done", closedAt: at, closeNote: note, updatedAt: at };
+      this.groups.set(taskGroupId, closed);
+      try { this.#saveState(true); } catch (error) { this.groups.set(taskGroupId, group); throw error; }
+      this.onTransition?.();
+    }
+    return { ...this.groups.get(taskGroupId) };
+  }
+
+  updateProgress(seq, progress) {
+    if (this.entries.get(seq)?.status !== "accepted" || !progress || typeof progress !== "object") return;
+    const fields = {};
+    for (const key of ["phase", "summary", "conversationStatus", "lastStepType", "lastStepIndex"]) {
+      const value = progress[key];
+      if (typeof value === "string") fields[key] = value.slice(0, 200);
+      else if (Number.isSafeInteger(value)) fields[key] = value;
+    }
+    const previous = this.progress.get(seq);
+    const timestamp = new Date(progress.lastActivityAt ?? NaN);
+    const same = previous && Object.keys(fields).every(key => fields[key] === previous[key]);
+    let lastActivityAt = same ? previous.lastActivityAt : this.now();
+    if (Number.isFinite(timestamp.getTime())) lastActivityAt = timestamp.toISOString();
+    this.progress.set(seq, { ...fields, lastActivityAt });
   }
 
   getBySeq(seq) {
@@ -322,15 +374,20 @@ export class LocalBoardStore {
     return seq === undefined ? null : this.getBySeq(seq);
   }
 
-  listEntries({ taskGroupId, sessionKey, agentId, status, limit = 50 } = {}) {
+  listEntries({ taskGroupId, sessionKey, agentId, status, limit = 50, sinceSeq = 0, compact = false } = {}) {
     const max = Number.isSafeInteger(limit) && limit > 0 ? limit : 50;
     const items = [];
     for (const entry of this.entries.values()) {
-      if ((taskGroupId && entry.taskGroupId !== taskGroupId) || (sessionKey && entry.sessionKey !== sessionKey)
+      if (entry.seq <= sinceSeq || (taskGroupId && entry.taskGroupId !== taskGroupId) || (sessionKey && entry.sessionKey !== sessionKey)
           || (agentId && entry.target.agentId !== agentId) || (status && entry.status !== status)) continue;
       items.push(entry);
     }
-    return items.slice(-max).map(entry => structuredClone(entry));
+    return items.slice(-max).map(entry => {
+      if (!compact) return structuredClone(entry);
+      const { seq, requestId, taskGroupId, kind, sessionKey, status, deliveryState, updatedAt, inReplyToSeq } = entry;
+      return { seq, requestId, taskGroupId, kind, sessionKey, status, deliveryState, updatedAt, inReplyToSeq,
+        agentId: entry.target.agentId, diagnosticCode: entry.diagnostic?.code ?? entry.pauseCode };
+    });
   }
 
   listSessions() {

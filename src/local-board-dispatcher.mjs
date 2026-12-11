@@ -1,5 +1,7 @@
 import { classifyRuntimeFailure, detectActionRequiredReply } from "./local-board-adapters.mjs";
 import { PERMISSION_PAUSE } from "./local-board-store.mjs";
+import { LocalBoardMonitor } from "./local-board-monitor.mjs";
+import { LocalBoardNarrator } from "./local-board-narrator.mjs";
 
 const REQUEUE_CODES = new Set(["PEER_REPLY_PENDING", "ANTIGRAVITY_RECIPIENT_BUSY", "RELAY_UNREACHABLE"]);
 const MAX_TRANSPORT_RETRIES = 20; // a socket that refuses every unsent write stops being "transient" after ~40s of ticks
@@ -14,14 +16,43 @@ const deliveryOf = (error) => {
 };
 
 export class LocalBoardDispatcher {
-  constructor({ store, registry, scope, activeTickMs = 2000, maxConcurrent = 8, sessionSettleMs = 30000, stoppedNoticeAfterMs = 60000, stuckNoticeAfterMs = 30000, onStuckNotice = null, logger = () => {} } = {}) {
-    Object.assign(this, { store, registry, scope, activeTickMs, maxConcurrent, sessionSettleMs, stoppedNoticeAfterMs, stuckNoticeAfterMs, onStuckNotice, logger });
+  constructor({ store, registry, scope, activeTickMs = 2000, maxConcurrent = 8, sessionSettleMs = 30000, stoppedNoticeAfterMs = 60000, stuckNoticeAfterMs = 30000, onStuckNotice = null, logger = () => {}, monitorIntervalMs = 15000, ...monitorOptions } = {}) {
+    Object.assign(this, { store, registry, scope, activeTickMs, maxConcurrent, sessionSettleMs, stoppedNoticeAfterMs, logger });
     this.timer = null;
     this.stopped = false;
     this.wakeQueued = false;
     this.inFlight = new Map(); // "s:<sessionKey>" (dispatch) or "o:<seq>" (observe) -> seq
-    this.stuckNoticesAlerted = new Set();
+    this.monitorIntervalMs = monitorIntervalMs;
+    this.nextSweepAt = 0;
+    this.monitor = new LocalBoardMonitor({ ...monitorOptions, store, stuckAlertMs: monitorOptions.stuckAlertMs ?? stuckNoticeAfterMs,
+      probe: target => registry.get(target.agentId)?.adapter?.probeSessionState(target),
+      observe: entry => this.#run("o:" + entry.seq, entry.seq, () => this.#observe(entry)),
+      recover: (entry, payload) => this.#emit(entry, payload), onStuckNotice,
+      onAlert: item => {
+        logger("Board stall #" + item.seq + " " + JSON.stringify(item));
+        monitorOptions.onAlert?.(item);
+      } });
+    this.narrator = new LocalBoardNarrator(store, this.monitor);
+    this.store.onTransition = () => {
+      if (this.projectionPending || this.stopped) return;
+      this.projectionPending = true;
+      queueMicrotask(() => {
+        this.projectionPending = false;
+        if (!this.stopped) this.#project();
+      });
+    };
     if (registry) registry.onActivity = () => this.wake();
+  }
+
+  #project() {
+    try { this.narrator.write(); }
+    catch (error) { this.logger("Board overview write failed: " + error.message); }
+  }
+
+  async sweep() {
+    const findings = await this.monitor.sweep();
+    if (!this.stopped) this.#project();
+    return findings;
   }
 
   hasHotReloadBlockingWork() {
@@ -38,6 +69,7 @@ export class LocalBoardDispatcher {
 
   start() {
     this.stopped = false;
+    this.#project();
     this.wake();
   }
 
@@ -75,6 +107,10 @@ export class LocalBoardDispatcher {
     try {
       this.syncRegistry();
       this.store.sweepExpired(new Set(this.inFlight.values()));
+      if (this.store.nowMs() >= this.nextSweepAt) {
+        this.nextSweepAt = this.store.nowMs() + this.monitorIntervalMs;
+        work.push(this.sweep().catch(error => this.logger("Board monitor failed: " + error.message)));
+      }
       this.#flushNotifications();
       let dispatching = [...this.inFlight.keys()].filter(key => key.startsWith("s:")).length;
       for (const sessionKey of this.store.queuedSessionKeys()) {
@@ -90,8 +126,11 @@ export class LocalBoardDispatcher {
     } catch (error) {
       this.logger(`local board tick error: ${error?.message ?? error}`);
     }
-    if (!this.stopped && !this.timer && this.store.hasActiveWork()) {
-      this.timer = setTimeout(() => { this.timer = null; void this.tick(); }, this.activeTickMs);
+    const active = this.store.hasActiveWork();
+    const monitorNeeded = active || !this.store.pendingNotifications().next().done || [...this.store.entries.values()].some(entry => this.store.groups.get(entry.taskGroupId)?.status === "open"
+      && (entry.status === "paused" || (entry.status === "unknown" && !entry.resolution && entry.deliveryState !== "sent")));
+    if (!this.stopped && !this.timer && monitorNeeded) {
+      this.timer = setTimeout(() => { this.timer = null; void this.tick(); }, active ? Math.min(this.activeTickMs, this.monitorIntervalMs) : this.monitorIntervalMs);
       this.timer.unref?.();
     }
     await Promise.all(work);
@@ -164,11 +203,6 @@ export class LocalBoardDispatcher {
         diagnostic: { code: probe.pauseCode, reason: probe.reason ?? "Target session is waiting for human approval or input" } }));
     }
     if (probe.state === "stopped" && entry.target.sessionId) {
-      if (["notice", "callback"].includes(entry.kind) && !this.stuckNoticesAlerted.has(entry.seq) && (this.store.nowMs() - (Date.parse(entry.createdAt) || 0) >= this.stuckNoticeAfterMs)) {
-        this.stuckNoticesAlerted.add(entry.seq);
-        this.logger(`notice #${entry.seq} stuck queued for stopped target ${entry.sessionKey} (${probe.code ?? "TARGET_STOPPED"})`);
-        try { await this.onStuckNotice?.(entry, probe); } catch {}
-      }
       const missing = ["ANTIGRAVITY_RECIPIENT_MISSING", "CODEX_THREAD_NOT_FOUND", "CLAUDE_SESSION_NOT_READY"].includes(probe.code);
       if (missing || (this.store.nowMs() - (Date.parse(entry.createdAt) || 0) >= this.stoppedNoticeAfterMs)) {
         const noticed = Boolean(this.#emit(entry, { status: "queued", noticeKind: "target_stopped",
@@ -229,7 +263,10 @@ export class LocalBoardDispatcher {
     const adapter = this.registry.get(entry.target.agentId)?.adapter;
     if (!adapter?.observeCompletion) return false;
     const obs = await adapter.observeCompletion(entry);
-    if (!obs || obs.status === "running") return false;
+    if (!obs || obs.status === "running") {
+      if (obs?.progress) this.store.updateProgress(entry.seq, obs.progress);
+      return false;
+    }
     if (obs.status === "paused") {
       if (obs.turnEnded || obs.pauseCode === PERMISSION_PAUSE) {
         const diagnostic = { code: obs.pauseCode ?? PERMISSION_PAUSE, reason: obs.reason ?? PERMISSION_REASON };

@@ -541,3 +541,35 @@ test("completed worker receipts are pruned when maxRecords is reached instead of
   assert.ok(box.relay.jobs.size <= 4);
   assert.equal(box.relay.jobs.has(ids[0]), false);
 });
+
+test("board discovery applies authorization and state before limits to sessions and cursors", async t => {
+  const rows = [];
+  const box = await fixture(t, { limits: { boardAdapterFactories: { "codex-desktop": () => ({ listSessions: async () => rows }) } } });
+  box.relay.boardDispatcher.stop();
+  const agentId = "codex-desktop";
+  rows.push({ agentId, cwd: box.directory, sessionId: "private", state: "waiting" },
+    { agentId, cwd: box.project, sessionId: "offline", state: "stopped" },
+    ...Array.from({ length: 55 }, (_, i) => ({ agentId, cwd: box.project, sessionId: String(i), state: "waiting" })));
+  for (const row of rows.slice(0, 3)) {
+    const { entry } = box.relay.boardStore.enqueue({ requestId: randomUUID(), target: row, prompt: "check" });
+    box.relay.boardStore.setSessionState(entry.sessionKey, row.state);
+  }
+  const defaults = await box.call("board_sessions", { agentId });
+  assert.equal(defaults.sessions.length, 50);
+  assert.deepEqual(defaults.boardCursors.map(s => s.sessionId), ["0"]);
+  assert.deepEqual(defaults.sessions.slice(0, 2).map(s => s.sessionId), ["0", "1"]);
+  const scoped = await box.call("board_sessions", { agentId, cwd: box.project, limit: 1 });
+  assert.deepEqual(scoped.sessions.map(s => s.sessionId), ["offline"]);
+  const all = await box.call("board_sessions", { agentId, includeStopped: true, authorizedOnly: false, limit: 100 });
+  assert.deepEqual(all.sessions, rows);
+  assert.equal(all.boardCursors.length, 3);
+  const id = box.relay.boardStore.listGroups()[0].taskGroupId;
+  const overview = await box.call("board_overview", { taskGroupId: id });
+  assert.equal(overview.groups[0].state, "active");
+  await box.call("board_close_group", { taskGroupId: id, note: "finished" });
+  assert.equal((await box.call("board_overview", { taskGroupId: id })).groups.length, 0);
+  assert.equal((await box.call("board_overview", { taskGroupId: id, includeDone: true })).groups[0].closeNote, "finished");
+  const list = await box.call("board_list", { sinceSeq: 1, compact: true });
+  assert.deepEqual(list.entries.map(entry => entry.seq), [2, 3]);
+  assert.ok(list.entries.every(entry => !("prompt" in entry)));
+});
