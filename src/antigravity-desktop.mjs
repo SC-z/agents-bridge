@@ -210,7 +210,7 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     const last = snapshot.steps.at(-1) ?? root;
     const activity = last.completedAt ?? last.createdAt;
     const progress = { lastStepIndex: last.index, lastStepType: last.type, lastActivityAt: activity == null ? null : new Date(activity).toISOString(), conversationStatus: current[0].status };
-    if (!reply && current[0].status === "CASCADE_RUN_STATUS_IDLE" && now() - root.createdAt >= 15000) {
+    if (!reply && current[0].status === "CASCADE_RUN_STATUS_IDLE" && now() - (activity ?? root.createdAt) >= 15000) {
       return observation("ambiguous", "ANTIGRAVITY_IDLE_WITHOUT_REPLY");
     }
     if (!reply) return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED", progress);

@@ -137,7 +137,7 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
       let callbackWarning = null;
       if (args.replyTo?.sessionId && args.notifyOnFinish !== false) {
         let sessionsRes = null;
-        try { sessionsRes = await call("board_sessions", { agentId: args.replyTo.agentId, cwd: args.replyTo.cwd }, { env, timeoutMs: 2000 }); } catch {}
+        try { sessionsRes = await call("board_sessions", { agentId: args.replyTo.agentId, cwd: args.replyTo.cwd, authorizedOnly: false, limit: 200 }, { env, timeoutMs: 2000 }); } catch {}
         if (Array.isArray(sessionsRes?.sessions)) {
           const live = sessionsRes.sessions.filter(s => s && s.state !== "stopped");
           const exact = live.find(s => s.sessionId === args.replyTo.sessionId);
@@ -283,7 +283,7 @@ export async function defaultStandaloneOrigin(extra, args, env = process.env, {
     let fallbackCwd = typeof identity?.cwd === "string" && path.isAbsolute(identity.cwd) ? path.resolve(identity.cwd) : null;
     if (!fallbackCwd && RELAY_UUID.test(metaConvId)) {
       try {
-        const res = await callRelay("board_sessions", { agentId: "antigravity-desktop" }, { env, timeoutMs: 2000 });
+        const res = await callRelay("board_sessions", { agentId: "antigravity-desktop", authorizedOnly: false, limit: 200 }, { env, timeoutMs: 2000 });
         const hit = (res?.sessions ?? []).find(s => s?.sessionId === metaConvId && s?.cwd && path.isAbsolute(s.cwd));
         if (hit) fallbackCwd = path.resolve(hit.cwd);
       } catch {}
@@ -345,7 +345,7 @@ export async function defaultStandaloneOrigin(extra, args, env = process.env, {
     let callerCwd = typeof env.CODEX_CWD === "string" && path.isAbsolute(env.CODEX_CWD.trim()) ? path.resolve(env.CODEX_CWD.trim()) : null;
     if (!callerCwd) {
       try {
-        const res = await callRelay("board_sessions", { agentId: "codex-desktop" }, { env, timeoutMs: 2000 });
+        const res = await callRelay("board_sessions", { agentId: "codex-desktop", authorizedOnly: false, limit: 200 }, { env, timeoutMs: 2000 });
         const hit = (res?.sessions ?? []).find(s => s?.sessionId === env.CODEX_THREAD_ID && s?.cwd && path.isAbsolute(s.cwd));
         if (hit) callerCwd = path.resolve(hit.cwd);
       } catch {}
@@ -356,7 +356,7 @@ export async function defaultStandaloneOrigin(extra, args, env = process.env, {
     try {
       // The caller thread is the one running this tool call; it may sit in a different project than the
       // target, so search all Codex threads first and use the target cwd only to break ties.
-      const res = await callRelay("board_sessions", { agentId: "codex-desktop" }, { env, timeoutMs: 3000 });
+      const res = await callRelay("board_sessions", { agentId: "codex-desktop", authorizedOnly: false, limit: 200 }, { env, timeoutMs: 3000 });
       let working = (res?.sessions ?? []).filter(s =>
         s?.state === "working"
         && s?.sessionId

@@ -902,7 +902,10 @@ test("defaultStandaloneOrigin prefers caller own cwd from board_sessions over ta
     {},
     {
       listClaudeSessionsFn: () => [],
-      callRelay: async () => ({ sessions: [{ agentId: "antigravity-desktop", sessionId: agyConv, cwd: callerDir }] }),
+      callRelay: async (_op, params) => {
+        assert.equal(params.authorizedOnly, false);
+        return { sessions: [{ agentId: "antigravity-desktop", sessionId: agyConv, cwd: callerDir }] };
+      },
     },
   );
   assert.deepEqual(agyOrigin, { agentId: "antigravity-desktop", sessionId: agyConv, cwd: path.resolve(callerDir) });
@@ -913,7 +916,10 @@ test("defaultStandaloneOrigin prefers caller own cwd from board_sessions over ta
     { CODEX_THREAD_ID: "codex-caller-1" },
     {
       listClaudeSessionsFn: () => [],
-      callRelay: async () => ({ sessions: [{ agentId: "codex-desktop", sessionId: "codex-caller-1", cwd: callerDir }] }),
+      callRelay: async (_op, params) => {
+        assert.equal(params.authorizedOnly, false);
+        return { sessions: [{ agentId: "codex-desktop", sessionId: "codex-caller-1", cwd: callerDir }] };
+      },
     },
   );
   assert.deepEqual(codexOrigin, { agentId: "codex-desktop", sessionId: "codex-caller-1", cwd: path.resolve(callerDir) });
@@ -982,11 +988,13 @@ test("send_board_task validates explicit replyTo, auto-upgrades stale sessionId,
   const sentPayloads = [];
   const tools = new Map();
 
+  const seenBoardSessionCalls = [];
   registerLocalBoardTools((name, _def, handler) => tools.set(name, handler), {
     env: {},
     resolveOrigin: async () => ({ agentId: "claude-desktop", sessionId: liveId, taskId: "local_live_task", cwd: dir }),
     call: async (method, args) => {
       if (method === "board_sessions") {
+        seenBoardSessionCalls.push(args);
         return {
           sessions: [
             { agentId: "claude-desktop", sessionId: liveId, taskId: "local_live_task", cwd: dir, state: "waiting" },
@@ -1027,6 +1035,7 @@ test("send_board_task validates explicit replyTo, auto-upgrades stale sessionId,
   });
   assert.match(res3.structuredContent.callbackWarning, /not currently active/);
   assert.equal(sentPayloads[2].replyTo.sessionId, unresolvableId);
+  assert.ok(seenBoardSessionCalls.every(args => args.authorizedOnly === false));
 });
 
 test("LocalBoardDispatcher triggers onStuckNotice once when a notice stays queued on a stopped target", async (t) => {

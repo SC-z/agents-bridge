@@ -255,6 +255,10 @@ export class LocalBoardStore {
       this.progress.delete(entry.seq);
       this.requestIndex.delete(entry.requestId);
     }
+    const referencedGroups = new Set([...this.entries.values()].map(entry => entry.taskGroupId));
+    for (const [id, group] of this.groups) {
+      if (group.status === "done" && !referencedGroups.has(id)) this.groups.delete(id);
+    }
     this.#saveState();
   }
 

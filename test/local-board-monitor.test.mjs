@@ -180,3 +180,22 @@ test("running observer progress reaches a participant and the read-only terminal
   assert.match(status, /1 open groups.*1 active tasks/);
   assert.match(status, /Running integration tests/);
 });
+
+test("pruning removes closed groups once all of their entries are pruned", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "board-prune-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new LocalBoardStore({ root: path.join(dir, "board"), maxEntries: 10 });
+  store.initialize();
+  const target = { agentId: "codex-desktop", sessionId: "worker", cwd: dir };
+  const doneEntry = store.enqueue({ requestId: randomUUID(), target, prompt: "done group" }).entry;
+  store.markTerminal(doneEntry.seq, { status: "completed", output: "ok" });
+  store.closeGroup(doneEntry.taskGroupId, { note: "all done" });
+  const openEntry = store.enqueue({ requestId: randomUUID(), target, prompt: "open group" }).entry;
+  store.markTerminal(openEntry.seq, { status: "completed", output: "ok" });
+  for (let i = 0; i < 10; i++) {
+    const filler = store.enqueue({ requestId: randomUUID(), target, prompt: `filler ${i}` }).entry;
+    store.markTerminal(filler.seq, { status: "completed", output: "ok" });
+  }
+  assert.equal(store.groups.has(doneEntry.taskGroupId), false);
+  assert.equal(store.groups.has(openEntry.taskGroupId), true);
+});

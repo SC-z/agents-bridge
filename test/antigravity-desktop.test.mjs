@@ -198,6 +198,9 @@ test("native acceptance and an idle conversation cannot confirm an unrelated or 
   }
   assert.equal((await f.observe(f.record, 14999)).replyObservation.status, "pending");
   assert.equal((await f.observe()).replyObservation.code, "ANTIGRAVITY_IDLE_WITHOUT_REPLY");
+  f.insert(nativeStep({ index: 2, tools: true, time: 1793706610000 }));
+  assert.equal((await f.observe(f.record, 20000)).replyObservation.status, "pending");
+  assert.equal((await f.observe(f.record, 25000)).replyObservation.code, "ANTIGRAVITY_IDLE_WITHOUT_REPLY");
   f.insert(nativeStep({ index: 2, executionId: crypto.randomUUID() }));
   f.insert(nativeStep({ index: 3, type: 14 }));
   assert.equal((await f.observe()).status, "reply_received");
