@@ -110,6 +110,8 @@ test("sidecar persists the pre-send boundary and refreshes native replies withou
   const sidecar = await startAntigravitySidecar(options);
   t.after(() => sidecar.close());
   const request = { operation: "send", requestId, conversationId, cwd: options.directory, sender: { provider: "codex", id: crypto.randomUUID() }, prompt: "Fixture message" };
+  await assert.rejects(state.handler({ ...request, prompt: "x".repeat(30001) }), { code: "ANTIGRAVITY_PROMPT_TOO_LARGE", deliveryState: "not_sent" });
+  await assert.rejects(state.handler({ ...request, prompt: "" }), { code: "ANTIGRAVITY_INVALID_REQUEST", deliveryState: "not_sent" });
   assert.equal((await state.handler(request)).status, "pending");
   await new Promise((resolve) => setImmediate(resolve));
   const receipt = await state.handler({ operation: "receipt", requestId });

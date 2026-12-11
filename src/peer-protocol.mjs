@@ -65,6 +65,7 @@ export function parseFrame(line) {
   const inner = raw.match(/<cross-session-message[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/);
   return {
     msgId: frame.msg_id ?? null,
+    ...(frame.inReplyTo != null || frame.in_reply_to != null ? { inReplyTo: frame.inReplyTo ?? frame.in_reply_to } : {}),
     from: frame.from ?? null,
     fromSocket: decodePeerAddress(frame.from),
     text: (inner ? inner[1] : raw).trim(),
@@ -915,13 +916,14 @@ export class PeerEndpoint {
   #receiveMessage(message) {
     const key = message.inReplyTo ?? [...this.pendingMessages].find(([, entry]) => entry.targetSocket === message.fromSocket)?.[0];
     const pending = this.pendingMessages.get(key);
-    const correlated = pending && (!pending.transcriptSession || (message.source === "transcript" && message.inReplyTo === key));
-    if (this.strict && !(key && correlated && pending.targetSocket === message.fromSocket)) {
+    const correlated = pending && pending.targetSocket === message.fromSocket && (message.source === "transcript"
+      ? message.inReplyTo === key : message.inReplyTo == null || message.inReplyTo === key);
+    if (this.strict && !(key && correlated)) {
       this.log(`ignored uncorrelated inbound peer message from ${message.fromSocket ?? "?"} in hardened mode`);
       return;
     }
     const record = { ...message };
-    if (key && correlated && pending.targetSocket === record.fromSocket) {
+    if (key && correlated) {
       const sent = this.sentMessages.get(key);
       if (sent) {
         record.inReplyTo = key;
@@ -1170,7 +1172,7 @@ export class PeerEndpoint {
   waitForReply(fromSocket, { timeoutMs = 120000, since = Date.now(), afterSequence = null, msgId } = {}) {
     const expectsTranscript = Boolean(msgId && this.sentMessages.get(msgId)?.transcriptSession);
     const matches = (record) => record.kind !== "delivery_status" && record.fromSocket === fromSocket
-      && (!expectsTranscript || (record.source === "transcript" && record.inReplyTo === msgId))
+      && (!expectsTranscript || record.inReplyTo === msgId)
       && (!record.inReplyTo || !msgId || record.inReplyTo === msgId)
       && (afterSequence === null ? record.receivedAt >= since : record.sequence > afterSequence);
     const existing = this.inbox.find(matches);

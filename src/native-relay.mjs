@@ -252,7 +252,9 @@ export function nativeDesktopOperationParams({ executorThreadId, operation, argu
 export function decodeNativeToolResult(result) {
   if (result?.success !== true || result?.isError === true) {
     const detail = (result?.contentItems ?? result?.content ?? []).filter((item) => typeof item?.text === "string").map((item) => item.text).join("\n").slice(0, 2000);
-    throw new NativeRelayError(detail || "Codex Desktop did not confirm the requested operation", "NATIVE_DISPATCH_FAILED");
+    const error = new NativeRelayError(detail || "Codex Desktop did not confirm the requested operation", "NATIVE_DISPATCH_FAILED");
+    if (result?.isError === true) Object.assign(error, { deliveryState: "not_sent", sent: false });
+    throw error;
   }
   let decoded = result.structuredContent;
   if (decoded === undefined) {

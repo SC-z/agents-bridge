@@ -273,6 +273,22 @@ test("isolates native and plugin MCPs without changing auth or policy and sends 
   assert.deepEqual(f.events, [{ type: "session", sessionId: SESSION_ID }, { type: "accepted", sessionId: SESSION_ID }]);
 });
 
+test("git check exemption is bound to the rechecked project and launch errors retain safe stderr", async t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "worker-project-"));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const cwd = fs.realpathSync(project);
+  const f = fixture({ settings: { cwd, recheckProject: () => cwd } });
+  const { pending } = await launched(f);
+  assert.ok(f.calls.at(-1).args.includes("--skip-git-repo-check"));
+  f.job.stderr.write("launch error " + TOKEN + " " + "y".repeat(1000));
+  f.job.close(1);
+  await assert.rejects(pending, e => e.deliveryState === "not-sent" && e.message.includes("launch error")
+    && !e.message.includes(TOKEN) && e.message.length < 600);
+  const denied = fixture({ settings: { cwd, recheckProject: () => process.cwd() } });
+  await assert.rejects(denied.run(), { code: "PERMISSION_DENIED" });
+  assert.ok(denied.calls.every(call => !call.args.includes("exec")));
+});
+
 test("thread.started alone never marks delivery accepted", async () => {
   const f = fixture();
   const { pending } = await launched(f);
@@ -409,6 +425,7 @@ test("launch failure before stdin is not sent and partial input failure is unkno
   await assert.rejects(early.run(), { code: "SPAWN_FAILED", phase: "launch", deliveryState: "not-sent", sent: false });
   const partial = fixture();
   const { pending } = await launched(partial);
+  partial.job.event({ type: "thread.started", thread_id: PROVIDER_ID });
   partial.job.stdin.emit("error", new Error(TOKEN));
   await assert.rejects(pending, { code: "STDIN_ERROR", phase: "send", deliveryState: "unknown", sent: false });
   assert.equal(partial.job.writes.length, 1);
@@ -423,21 +440,22 @@ test("abort before launch starts no process and abort after stdin never retries"
   const after = new AbortController();
   const f = fixture({ settings: { signal: after.signal } });
   const { pending } = await launched(f);
+  f.job.event({ type: "thread.started", thread_id: PROVIDER_ID });
   after.abort();
   await assert.rejects(pending, { code: "ABORTED", deliveryState: "unknown" });
   assert.equal(f.calls.length, 3);
   assert.equal(f.job.killed, true);
 });
 
-test("bounds output and diagnostics and reports timeout after writing as unknown", async () => {
-  for (const write of [(job) => job.stdout.write("x".repeat(2 * 1024 * 1024 + 1)), (job) => job.stderr.write("x".repeat(256 * 1024 + 1))]) {
+test("bounds output and diagnostics and reports timeout before a provider response as unsent", async () => {
+  for (const [stream, size, expected] of [["stdout", 2 * 1024 * 1024, "unknown"], ["stderr", 256 * 1024, "not-sent"]]) {
     const f = fixture();
     const { pending } = await launched(f);
-    write(f.job);
-    await assert.rejects(pending, { code: "OUTPUT_LIMIT", deliveryState: "unknown" });
+    f.job[stream].write("x".repeat(size + 1));
+    await assert.rejects(pending, { code: "OUTPUT_LIMIT", deliveryState: expected });
   }
   const timed = fixture({ settings: { timeoutMs: 30 } });
-  await assert.rejects(timed.run(), { code: "TIMEOUT", deliveryState: "unknown" });
+  await assert.rejects(timed.run(), { code: "TIMEOUT", deliveryState: "not-sent" });
   assert.equal(timed.calls.length, 3);
 });
 

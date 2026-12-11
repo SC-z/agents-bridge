@@ -15,6 +15,7 @@ const ACTIVE_IN_QUEUE = new Set(["queued", "paused", "dispatching"]);
 const MAX_TEXT_BYTES = 256 * 1024;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_HOPS = 4;
+const MAX_GROUP_TASKS = 32;
 const fail = (code, message, deliveryState = "not_sent") => relayFailure(code, message, deliveryState);
 // Only an unresolved unknown whose delivery is itself uncertain holds the session: resending could duplicate work.
 // A known delivery with a lost result (relay restart, observation timeout) has nothing to replay.
@@ -97,7 +98,7 @@ function formatCallbackPrompt(source, { status, output, diagnostic, noticeKind, 
   if (diagnostic?.code || diagnostic?.reason) lines.push(`Diagnostic: [${diagnostic.code ?? "ERROR"}] ${diagnostic.reason ?? ""}`.trim());
   if (typeof output === "string" && output.trim()) {
     const chars = [...output];
-    lines.push("", "Result:", chars.length > 4000 ? `${chars.slice(0, 4000).join("")}\n...[truncated]` : output);
+    lines.push("", "Result:", chars.length > 8000 ? `${chars.slice(0, 5500).join("")}\n[truncated; use read_board_delivery for full output]\n${chars.slice(-2500).join("")}` : output);
   }
   return lines.join("\n");
 }
@@ -253,7 +254,6 @@ export class LocalBoardStore {
     if (!RELAY_UUID.test(requestId ?? "")) throw fail("BOARD_REQUEST_INVALID", "requestId must be a valid UUID");
     if (!["task", "callback", "notice"].includes(kind)) throw fail("BOARD_REQUEST_INVALID", "kind must be task, callback, or notice");
     if (!Number.isSafeInteger(hopCount) || hopCount < 0) throw fail("BOARD_REQUEST_INVALID", "hopCount must be a non-negative integer");
-    if (hopCount > MAX_HOPS) throw fail("BOARD_HOP_LIMIT_EXCEEDED", `Callback hop limit (${MAX_HOPS}) exceeded`);
     if (mode !== "queue") throw fail("DELIVERY_MODE_UNSUPPORTED", `Delivery mode "${mode}" is not supported in Phase 1; use "queue"`);
     if (typeof prompt !== "string" || !prompt.trim() || prompt.includes("\0") || Buffer.byteLength(prompt, "utf8") > MAX_TEXT_BYTES) {
       throw fail("BOARD_REQUEST_INVALID", "prompt must be non-empty UTF-8 within 256 KiB without NUL");
@@ -274,13 +274,18 @@ export class LocalBoardStore {
     }
     let effectiveHopCount = hopCount;
     if (kind === "task" && taskGroupId) {
-      let maxGroupHop = -1;
+      let count = 0;
       for (const item of this.entries.values()) {
-        if (item.taskGroupId === group && Number.isSafeInteger(item.hopCount) && item.hopCount > maxGroupHop) maxGroupHop = item.hopCount;
+        if (item.kind !== "task" || item.taskGroupId !== group) continue;
+        count++;
+        if (normalizedReplyTo && item.target.agentId === normalizedReplyTo.agentId && item.target.cwd === normalizedReplyTo.cwd
+            && (item.target.sessionId ?? null) === (normalizedReplyTo.sessionId ?? null)) {
+          effectiveHopCount = Math.max(effectiveHopCount, (item.hopCount ?? 0) + 1);
+        }
       }
-      if (maxGroupHop >= 0) effectiveHopCount = Math.max(effectiveHopCount, maxGroupHop + 1);
+      if (count >= MAX_GROUP_TASKS) throw fail("BOARD_GROUP_TASK_LIMIT_EXCEEDED", "Task group reached its 32-task limit");
     }
-    if (effectiveHopCount > MAX_HOPS) throw fail("BOARD_HOP_LIMIT_EXCEEDED", `Callback hop limit (${MAX_HOPS}) exceeded`);
+    if (kind === "task" && effectiveHopCount > MAX_HOPS) throw fail("BOARD_HOP_LIMIT_EXCEEDED", "Delegation hop limit exceeded");
     if (this.entries.size >= this.maxEntries) this.#prune();
     if (this.entries.size >= this.maxEntries) throw fail("BOARD_STORAGE_LIMIT", "Local board has reached maxEntries limit");
     const sessionKey = sessionKeyFor(normalizedTarget);
@@ -487,7 +492,7 @@ export class LocalBoardStore {
   // Outbox: every callback/notice an entry still owes its replyTo, derived from durable entry state.
   *pendingNotifications() {
     for (const entry of this.entries.values()) {
-      if (!entry.notifyOnFinish || !entry.replyTo || entry.hopCount >= MAX_HOPS) continue;
+      if (!entry.notifyOnFinish || !entry.replyTo) continue;
       let payload;
       // A delivered task paused for a human was already reported as permission_required; its later TTL expiry is noise
       // (the user's answer arrives as a new task).
@@ -510,12 +515,12 @@ export class LocalBoardStore {
 
   enqueueCallback(sourceSeqOrEntry, { status, output = null, diagnostic = null, noticeKind = null, orphaned = false } = {}) {
     const source = this.entries.get(typeof sourceSeqOrEntry === "number" ? sourceSeqOrEntry : sourceSeqOrEntry?.seq);
-    if (!source?.replyTo || source.hopCount >= MAX_HOPS) return null;
+    if (!source?.replyTo) return null;
     const requestId = deterministicCallbackId(source.requestId, noticeKind ?? status);
     if (this.requestIndex.has(requestId)) return noticeKind ? null : this.getByRequestId(requestId);
     const { entry } = this.enqueue({
       requestId, kind: noticeKind ? "notice" : "callback", taskGroupId: source.taskGroupId, rootOrigin: source.rootOrigin, replyTo: null,
-      notifyOnFinish: false, hopCount: source.hopCount + 1, inReplyToSeq: source.seq, target: source.replyTo, mode: "queue",
+      notifyOnFinish: false, hopCount: source.hopCount, inReplyToSeq: source.seq, target: source.replyTo, mode: "queue",
       prompt: formatCallbackPrompt(source, { status, output, diagnostic, noticeKind, orphaned }),
       pauseCode: orphaned ? ORPHANED_PAUSE : null,
       pauseReason: orphaned ? "Original reply target agent was deregistered; result preserved under taskGroupId" : null,

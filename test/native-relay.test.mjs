@@ -45,6 +45,11 @@ describe("Desktop project task delivery", () => {
   const project = { projectId: "project-id", projectKind: "local", hostId: "local", path: root, label: "bridge" };
   const nativeResult = (result) => ({ success: true, contentItems: [{ type: "inputText", text: JSON.stringify(result) }] });
 
+  it("distinguishes explicit native rejection from missing confirmation", () => {
+    assert.throws(() => decodeNativeToolResult({ isError: true }), { sent: false, deliveryState: "not_sent" });
+    assert.throws(() => decodeNativeToolResult({}), e => e.sent === undefined && e.deliveryState === undefined);
+  });
+
   it("keeps Desktop permissions opt-in and honors an explicit disable over the shared setting", () => {
     const env = { CODEX_HOME: tempHome() };
     assert.equal(desktopTasksConfigured(env), false);

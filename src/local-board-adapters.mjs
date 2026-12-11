@@ -43,11 +43,11 @@ function mapCodexThreadState(status) {
 
 const ACTION_TAG = /\[(?:NEED_HUMAN|NEED_INPUT|ACTION_REQUIRED|PERMISSION_REQUIRED)\]/i;
 const ACTION_PATTERNS = [
-  /(?:需要|请).{0,12}(?:人工确认|你确认|您确认|授权|批准|许可|回复|补充)/,
+  /(?:需要|请)(?:人工|[你您])(?:确认|授权|批准|许可|回复|补充)|(?:需要|请)(?:授权|批准|许可)|请确认(?:是否|后|以下)/,
   /(?:需要|请)(?:你|您)?.{0,4}(?:输入|提供)(?!\s*⟦code⟧)/,
   /(?:是否|能否|可否).{0,12}(?:授权|批准|允许|继续|启动|执行)[^。.!！\n]{0,24}[？?]/,
   /(?:尚未|还没|未|暂未|没有).{0,8}(?:开始|启动|执行).{0,40}(?:等待|需要|请|确认|授权|批准)/,
-  /(?:等待|等你|等您).{0,12}(?:确认|授权|批准|回复|输入)/,
+  /(?:等待(?:人工|用户|[你您])?|等[你您])(?:的)?(?:确认|授权|批准|回复|输入)/,
   /需要(?:申请|获得)(?:权限|授权|许可)/,
   /(?:已暂停|先暂停|暂不执行).{0,30}(?:确认|授权|批准|回复)/,
   /waiting\s+for\s+(?:your|human|user)\s+(?:approval|confirmation|input|permission|authorization|decision)/i,
@@ -68,13 +68,17 @@ export function detectActionRequiredReply(output) {
 
 export function extractCodexTurnText(turn) {
   if (!turn || !Array.isArray(turn.items)) return "";
-  const chunks = [];
-  for (const item of turn.items) {
-    if (!item || typeof item !== "object") continue;
+  const messages = turn.items.filter(item => {
+    if (!item || typeof item !== "object") return false;
     const role = String(item.role ?? "").toLowerCase();
     const type = String(item.type ?? "").toLowerCase();
-    if (["user", "system", "developer"].includes(role) || ["usermessage", "user_message", "user"].includes(type)) continue;
-    if (!/assistant|agent|agentmessage|response|output|(?:^|\b)message(?:\b|$)/.test(`${role} ${type}`)) continue;
+    if (["user", "system", "developer"].includes(role) || ["usermessage", "user_message", "user"].includes(type)) return false;
+    return /assistant|agent|agentmessage|response|output|(?:^|\b)message(?:\b|$)/.test(`${role} ${type}`);
+  });
+  const final = messages.filter(item => item.phase === "final_answer");
+  const substantive = messages.filter(item => item.phase !== "commentary");
+  const chunks = [];
+  for (const item of final.length ? final : substantive.length ? substantive : messages) {
     if (typeof item.text === "string" && item.text.trim()) chunks.push(item.text);
     else if (typeof item.message === "string" && item.message.trim()) chunks.push(item.message);
     else if (Array.isArray(item.content)) {
@@ -120,6 +124,9 @@ export function createCodexDesktopAdapter(descriptor, {
     if (!target?.sessionId) return sessionIdRequired("Codex Desktop");
     try {
       const thread = (await readThread(target.sessionId))?.result?.thread;
+      if (thread?.archived === true || thread?.status?.type === "archived") {
+        return { state: "paused", pauseCode: "CODEX_THREAD_ARCHIVED", refuse: true, reason: "Codex Desktop thread is archived" };
+      }
       return thread ? mapCodexThreadState(thread.status) : { state: "stopped", code: "CODEX_THREAD_NOT_FOUND" };
     } catch (error) {
       const code = error?.code ?? "";
@@ -176,7 +183,7 @@ export function createCodexDesktopAdapter(descriptor, {
     if (latest && ["failed", "interrupted"].includes(latest.status)) {
       return { status: "failed", deliveryState: "sent", output: output || null, diagnostic: {
         code: `CODEX_TURN_${latest.status.toUpperCase()}`,
-        reason: latest.status === "interrupted" ? "Codex Desktop turn was interrupted before finishing." : "Codex Desktop turn failed.",
+        reason: latest.status === "interrupted" ? "Codex Desktop turn was interrupted before finishing." : latest.error?.message || "Codex Desktop turn failed.",
       } };
     }
     return { status: "completed", deliveryState: "sent", output };
@@ -345,8 +352,13 @@ export function createAntigravityDesktopAdapter(descriptor, {
     try { record = await callDesktop({ operation: "receipt", requestId: entry.adapterReceipt?.requestId ?? entry.requestId }); } catch { return RUNNING; }
     if (record?.status === "reply_received") return { status: "completed", deliveryState: "sent", output: record.result?.response ?? record.result?.reply ?? "" };
     if (record?.status === "failed") return { status: "failed", deliveryState: record.diagnostic?.deliveryState ?? "not_sent", diagnostic: record.diagnostic };
+    const observation = record?.replyObservation;
+    if (["ambiguous", "unavailable"].includes(observation?.status)) {
+      return { status: "unknown", deliveryState: "sent", diagnostic: { code: observation.code ?? "ANTIGRAVITY_OBSERVATION_FAILED",
+        reason: "Antigravity accepted the handoff but its reply could not be verified. Inspect the target conversation." } };
+    }
     if (record?.status === "unknown") return { status: "unknown", deliveryState: "unknown", diagnostic: record.diagnostic };
-    return RUNNING;
+    return observation?.progress ? { status: "running", progress: observation.progress } : RUNNING;
   };
 
   return { listSessions, probeSessionState, dispatch, observeCompletion, dispose: async () => {} };

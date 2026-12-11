@@ -300,6 +300,17 @@ describe("native Codex response observation", () => {
     assert.match(f.read(first).reason, /history changed/);
   });
 
+  it("requires independent desktop evidence for bridge-origin rollouts", t => {
+    const f = fixture(t);
+    const desktopEvidence = { thread: { id: THREAD_ID, kind: "codex", hostId: "local", cwd: f.cwd } };
+    for (const originator of ["Codex Desktop", "codex-mcp-bridge", "agents-bridge", "team-share"]) {
+      Object.assign(f.session.payload, { originator, source: "cli" });
+      fs.writeFileSync(f.file, line(f.session));
+      assert.equal(f.capture().status, "unavailable");
+      assert.equal(captureCodexRolloutWatermark({ threadId: THREAD_ID, expectedCwd: f.cwd, desktopEvidence }, { env: f.env }).status, "available");
+    }
+  });
+
   it("accepts CLI-origin responses only with independently confirmed native task ownership", (t) => {
     const f = fixture(t);
     Object.assign(f.session.payload, { originator: "codex-tui", source: "cli" });

@@ -24,6 +24,14 @@ export class LocalBoardDispatcher {
     if (registry) registry.onActivity = () => this.wake();
   }
 
+  hasHotReloadBlockingWork() {
+    if (this.inFlight.size) return true;
+    for (const entry of this.store.entries.values()) {
+      if (entry.status === "dispatching" || (entry.status === "accepted" && entry.target.agentId === "claude-desktop")) return true;
+    }
+    return false;
+  }
+
   hasActiveWork() {
     return this.store.hasActiveWork();
   }
@@ -70,7 +78,7 @@ export class LocalBoardDispatcher {
       this.#flushNotifications();
       let dispatching = [...this.inFlight.keys()].filter(key => key.startsWith("s:")).length;
       for (const sessionKey of this.store.queuedSessionKeys()) {
-        if (dispatching >= this.maxConcurrent) break;
+        if (this.draining || dispatching >= this.maxConcurrent) break;
         const entry = this.store.nextDrainable(sessionKey);
         if (entry && this.#settling(sessionKey)) continue;
         const task = entry && this.#run(`s:${sessionKey}`, entry.seq, () => this.#dispatch(entry));
@@ -127,7 +135,7 @@ export class LocalBoardDispatcher {
   }
 
   #settle(seq, { status, deliveryState, output = null, diagnostic = null }) {
-    if (status === "completed" && detectActionRequiredReply(output)) {
+    if (status === "completed" && this.store.entries.get(seq)?.kind === "task" && detectActionRequiredReply(output)) {
       this.store.markPaused(seq, { pauseCode: PERMISSION_PAUSE, pauseReason: PERMISSION_REASON, output, diagnostic: { code: PERMISSION_PAUSE, reason: PERMISSION_REASON } });
     } else {
       this.store.markTerminal(seq, { status, deliveryState, output, diagnostic });
@@ -156,7 +164,7 @@ export class LocalBoardDispatcher {
         diagnostic: { code: probe.pauseCode, reason: probe.reason ?? "Target session is waiting for human approval or input" } }));
     }
     if (probe.state === "stopped" && entry.target.sessionId) {
-      if (entry.kind === "notice" && !this.stuckNoticesAlerted.has(entry.seq) && (this.store.nowMs() - (Date.parse(entry.createdAt) || 0) >= this.stuckNoticeAfterMs)) {
+      if (["notice", "callback"].includes(entry.kind) && !this.stuckNoticesAlerted.has(entry.seq) && (this.store.nowMs() - (Date.parse(entry.createdAt) || 0) >= this.stuckNoticeAfterMs)) {
         this.stuckNoticesAlerted.add(entry.seq);
         this.logger(`notice #${entry.seq} stuck queued for stopped target ${entry.sessionKey} (${probe.code ?? "TARGET_STOPPED"})`);
         try { await this.onStuckNotice?.(entry, probe); } catch {}

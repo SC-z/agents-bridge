@@ -12,6 +12,7 @@ const MAX_ROLLOUT_BYTES = 16 * 1024 * 1024;
 const MAX_REPLY_BYTES = 1024 * 1024;
 const MAX_CACHED_RECORD_BYTES = 1024 * 1024;
 const DESKTOP_ORIGINATORS = new Set(["Codex Desktop", "codex_work_desktop"]);
+const LOCAL_BRIDGE_ORIGINATORS = new Set(["Codex Desktop", "codex-mcp-bridge", "agents-bridge", "team-share"]);
 const COMPLETED = new Set(["task_complete", "task_completed", "turn_complete", "turn_completed"]);
 const STARTED = new Set(["task_started", "turn_started"]);
 const FAILED = new Set(["task_aborted", "turn_aborted", "task_failed", "turn_failed"]);
@@ -171,7 +172,7 @@ function canonicalDirectory(value, label) {
 function validateIdentity({ session }, threadId, expectedCwd, desktopEvidence) {
   if (!session) throw new Error("The Codex rollout is missing its session identity");
   const desktop = DESKTOP_ORIGINATORS.has(session.originator) && session.source === "vscode";
-  const adopted = isLegacyCliSession(session) && confirmsDesktopTask(desktopEvidence, threadId, expectedCwd);
+  const adopted = (isLegacyCliSession(session) || LOCAL_BRIDGE_ORIGINATORS.has(session.originator)) && confirmsDesktopTask(desktopEvidence, threadId, expectedCwd);
   if (session.id !== threadId || (!desktop && !adopted)) throw new Error("The rollout does not confirm the exact native Codex Desktop task");
   if (typeof session.cwd !== "string" || !path.isAbsolute(session.cwd)) throw new Error("The original rollout workspace is missing or invalid");
 }

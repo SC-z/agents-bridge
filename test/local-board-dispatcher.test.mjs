@@ -50,7 +50,7 @@ test("queues when working/stopped, drains FIFO when waiting, and delivers revers
           deliveredToAntigravity.push(entry.prompt);
           return { deliveryState: "sent", immediateComplete: false, adapterReceipt: { requestId: entry.requestId } };
         },
-        observeCompletion: async () => ({ status: "completed", deliveryState: "sent", output: "ack" }),
+        observeCompletion: async () => ({ status: "completed", deliveryState: "sent", output: "[NEED_INPUT] approve?" }),
       }),
       "codex-desktop": () => ({ probeSessionState: async () => ({ state: "stopped" }) }),
       "builtin-cli": () => ({ probeSessionState: async () => ({ state: "waiting" }) }),
@@ -83,6 +83,7 @@ test("queues when working/stopped, drains FIFO when waiting, and delivers revers
   await dispatcher.tick();
   assert.equal(store.getByRequestId(req1).status, "accepted");
   assert.deepEqual(deliveredToClaude, ["inspect bug"]);
+  assert.equal(dispatcher.hasHotReloadBlockingWork(), true);
 
   // 4. Completion observed -> callback enqueued -> flushed back to antigravity-desktop on next tick
   claudeCompleted = true;
@@ -96,6 +97,7 @@ test("queues when working/stopped, drains FIFO when waiting, and delivers revers
   assert.equal(deliveredToAntigravity.length, 1);
   assert.match(deliveredToAntigravity[0], /Claude finished analysis/);
   assert.equal(dispatcher.hasActiveWork(), false);
+  assert.equal(dispatcher.hasHotReloadBlockingWork(), false);
 });
 
 test("paused approval gate sends single needs_attention notice and never clobbers approval prompt", async (t) => {
@@ -122,7 +124,7 @@ test("paused approval gate sends single needs_attention notice and never clobber
         probeSessionState: async () => ({ state: "waiting" }),
         dispatch: async (entry) => {
           notices.push(entry.prompt);
-          return { deliveryState: "sent", immediateComplete: true, output: "notified" };
+          return { deliveryState: "sent", immediateComplete: true, output: "[ACTION_REQUIRED]" };
         },
       }),
       "claude-desktop": () => ({ probeSessionState: async () => ({ state: "stopped" }) }),
@@ -146,6 +148,7 @@ test("paused approval gate sends single needs_attention notice and never clobber
   assert.equal(sentToCodex, 0);
   assert.equal(notices.length, 1);
   assert.match(notices[0], /WAITING_ON_APPROVAL/);
+  assert.equal(store.getByRequestId(deterministicCallbackId(req, "needs_attention")).status, "completed");
 
   // Approval cleared -> drains automatically
   codexProbe = { state: "waiting" };
@@ -247,6 +250,12 @@ test("extractCodexTurnText skips userMessage/user items and keeps assistant/agen
     ],
   });
   assert.equal(text, "Assistant real answer");
+  const items = [{ type: "agentMessage", phase: "commentary", text: "working" }];
+  assert.equal(extractCodexTurnText({ items }), "working");
+  items.push({ type: "agentMessage", text: "legacy answer" });
+  assert.equal(extractCodexTurnText({ items }), "legacy answer");
+  items.push({ type: "agentMessage", phase: "final_answer", text: "final" });
+  assert.equal(extractCodexTurnText({ items }), "final");
 });
 
 test("Codex adapter emits CODEX_TURN_NOT_STARTED when idle past grace window and CODEX_TURN_INTERRUPTED with partial output", async (t) => {
@@ -339,7 +348,9 @@ test("permission/confirmation replies pause entry, emit ACTION REQUIRED callback
   registry.load();
 
   assert.equal(detectActionRequiredReply("[NEED_HUMAN] Please approve deploy"), true);
-  assert.equal(detectActionRequiredReply("All 12 unit tests passed cleanly."), false);
+  for (const report of ["All 12 unit tests passed cleanly.", "评审已完成，后续建议需要补充两项单测。", "如需调整阈值请回复。", "已修复 3 个 bug，仍需等待 CI 确认。"]) {
+    assert.equal(detectActionRequiredReply(report), false, report);
+  }
 
   const dispatcher = new LocalBoardDispatcher({ store, registry, scope: allowAllScope() });
   const reqId = randomUUID();
@@ -1050,4 +1061,17 @@ test("LocalBoardDispatcher triggers onStuckNotice once when a notice stays queue
   await dispatcher.tick();
   await dispatcher.tick();
   assert.deepEqual(alerted, [entry.seq]);
+});
+
+test("archived Codex threads refuse delivery and failed turns expose their native reason", async () => {
+  const result = { thread: { status: { type: "archived" } }, turns: [] };
+  const adapter = createCodexDesktopAdapter({}, { relay: { requestDesktop: async () => ({ result }) } });
+  const target = { sessionId: "thread" };
+  assert.deepEqual(await adapter.probeSessionState(target), { state: "paused", refuse: true,
+    pauseCode: "CODEX_THREAD_ARCHIVED", reason: "Codex Desktop thread is archived" });
+  result.thread = { archived: true };
+  assert.equal((await adapter.probeSessionState(target)).refuse, true);
+  result.thread = { status: "idle" };
+  result.turns = [{ id: "new", status: "failed", error: { message: "native reason" } }];
+  assert.equal((await adapter.observeCompletion({ target })).diagnostic.reason, "native reason");
 });

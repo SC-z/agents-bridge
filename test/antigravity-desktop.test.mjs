@@ -164,7 +164,7 @@ function transcriptFixture(t) {
   const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
   const record = { ...identity, requestId: crypto.randomUUID(), digest, status: "accepted", createdAt: new Date(1793706599500).toISOString(), finishedAt: new Date(1793706600500).toISOString(), result: { status: "accepted", completed: false } };
   delete record.prompt;
-  const observe = (receipt = record) => observeAntigravityDelivery(receipt, { home: f.home, list: async () => [f.row] });
+  const observe = (receipt = record, elapsed = 15000) => observeAntigravityDelivery(receipt, { home: f.home, list: async () => [f.row], now: () => 1793706600000 + elapsed });
   return { ...f, db, filename, prompt, insert, record, observe };
 }
 
@@ -190,16 +190,22 @@ test("native acceptance and an idle conversation cannot confirm an unrelated or 
   f.insert(nativeStep({ index: 0, response: "unrelated reply" }));
   assert.equal((await f.observe()).status, "accepted");
   f.insert(nativeStep({ index: 1, type: 101 }));
-  for (const change of [{ tools: true }, { status: 2 }, { stopReason: 3 }, { executionId: crypto.randomUUID() }, { response: "" }]) {
+  for (const change of [{ tools: true }, { status: 2 }, { stopReason: 3 }, { response: "" }]) {
     f.insert(nativeStep({ index: 2, ...change }));
     const result = await f.observe();
     assert.equal(result.status, "accepted", JSON.stringify(change));
     assert.equal(result.result.response, undefined);
   }
-  f.insert(nativeStep({ index: 2 }));
+  assert.equal((await f.observe(f.record, 14999)).replyObservation.status, "pending");
+  assert.equal((await f.observe()).replyObservation.code, "ANTIGRAVITY_IDLE_WITHOUT_REPLY");
+  f.insert(nativeStep({ index: 2, executionId: crypto.randomUUID() }));
+  f.insert(nativeStep({ index: 3, type: 14 }));
+  assert.equal((await f.observe()).status, "reply_received");
+  f.db.prepare("DELETE FROM steps WHERE idx = 3").run();
   let inspections = 0;
   const running = await observeAntigravityDelivery(f.record, { home: f.home, list: async () => [{ ...f.row, status: ++inspections === 1 ? f.row.status : "busy" }] });
   assert.equal(running.status, "accepted");
+  assert.equal(running.replyObservation.progress.lastStepIndex, 2);
   assert.equal(running.replyObservation.code, "ANTIGRAVITY_REPLY_STILL_RUNNING");
 });
 
@@ -233,10 +239,12 @@ test("duplicate roots and interleaved prompts cannot claim a later native reply"
   f.insert(nativeStep({ index: 2, type: 101 }));
   f.insert(nativeStep({ index: 3 }));
   assert.equal((await f.observe()).replyObservation.code, "ANTIGRAVITY_REPLY_AMBIGUOUS");
-  for (const change of [{ type: 14 }, { type: 101, prompt: "other handoff" }, { type: 101, hidden: true, prompt: "[Agent handoff from another sender]" }, { type: 101, hidden: true, prompt: "[Notice] A different native command" }]) {
+  for (const change of [{ type: 14 }, { type: 101, prompt: "other handoff" }, { type: 101, hidden: true, sender: "another agent", prompt: "[Agent handoff from another sender]" }]) {
     f.insert(nativeStep({ index: 2, ...change }));
-    assert.equal((await f.observe()).status, "accepted");
+    assert.equal((await f.observe()).replyObservation.code, change.type === 14 ? "ANTIGRAVITY_REPLY_INTERRUPTED_BY_USER" : "ANTIGRAVITY_REPLY_INTERLEAVED");
   }
+  f.insert(nativeStep({ index: 2, type: 101, hidden: true, prompt: "new system notice" }));
+  assert.equal((await f.observe()).status, "reply_received");
 });
 
 test("legacy observation searches exact roots across long history instead of selecting the latest match", async (t) => {

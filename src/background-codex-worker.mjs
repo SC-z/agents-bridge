@@ -2,6 +2,7 @@ import { execFile, spawn as spawnProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { diagnosticText } from "./recipient-preflight.mjs";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 
@@ -44,6 +45,14 @@ function failure(code, phase, deliveryState = "not-sent", sent = false) {
 
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function stderrExcerpt(text, env, prompt) {
+  if (!text) return "";
+  for (const [key, value] of Object.entries(env)) {
+    if (value && /token|secret|password|auth|key/i.test(key)) text = text.replaceAll(value, "[redacted]");
+  }
+  return diagnosticText(text.replaceAll(prompt, "[prompt]")).trim().slice(0, 500);
 }
 
 function diagnosticCode(value, fallback) {
@@ -215,7 +224,7 @@ async function isolatedArgs(executable, settings, relayMcp) {
   return args;
 }
 
-export async function runCodexWorker({ executable, cwd, prompt, requestId, sessionId, env = process.env, relayMcp, onEvent = () => {}, signal, timeoutMs = 600000, spawn = spawnProcess } = {}) {
+export async function runCodexWorker({ executable, cwd, recheckProject, prompt, requestId, sessionId, env = process.env, relayMcp, onEvent = () => {}, signal, timeoutMs = 600000, spawn = spawnProcess } = {}) {
   let directory;
   try {
     if (!object(env) || typeof spawn !== "function" || typeof cwd !== "string" || !path.isAbsolute(cwd) || typeof prompt !== "string" || !prompt.trim()
@@ -241,6 +250,13 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
   if (signal?.aborted) throw failure("ABORTED", "launch");
   const remaining = timeoutMs - (Date.now() - startedAt);
   if (remaining <= 0) throw failure("TIMEOUT", "launch");
+  const projectArgs = [];
+  if (recheckProject) {
+    let authorized;
+    try { authorized = recheckProject(); } catch { throw failure("PERMISSION_DENIED", "launch"); }
+    if (authorized !== directory) throw failure("PERMISSION_DENIED", "launch");
+    projectArgs.push("--skip-git-repo-check");
+  }
   return new Promise((resolve, reject) => {
     let child;
     let settled = false;
@@ -257,7 +273,7 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
     let pendingEvents = Promise.resolve();
     const decoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
-    const state = () => wrote ? "unknown" : "not-sent";
+    const state = () => providerSessionId || accepted || stdoutBytes > 0 ? "unknown" : "not-sent";
     const finish = (error) => {
       if (settled) return;
       settled = true;
@@ -268,7 +284,12 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
         reject(error);
       } else resolve({ agent: "codex", output, sessionId: workerSessionId, requestId, deliveryState: "sent", sent: true, ...(usage ? { usage } : {}) });
     };
-    const fail = (code, phase = "run") => finish(failure(code, phase, state(), accepted));
+    const fail = (code, phase = "run") => {
+      const error = failure(code, phase, state(), accepted);
+      const excerpt = stderrExcerpt(diagnostic, childEnv, prompt);
+      if (excerpt) error.message += ": " + excerpt;
+      finish(error);
+    };
     const abort = () => fail("ABORTED");
     const timer = setTimeout(() => fail("TIMEOUT"), remaining);
     const notify = (event) => {
@@ -332,7 +353,7 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
     };
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      child = spawn(selected, [...overrides, "exec", "--json", "--ephemeral", "--color", "never", "-C", directory, "-"], {
+      child = spawn(selected, [...overrides, "exec", ...projectArgs, "--json", "--ephemeral", "--color", "never", "-C", directory, "-"], {
         cwd: directory, env: childEnv, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       });
       child.on("error", () => fail(wrote ? "PROCESS_ERROR" : "SPAWN_FAILED", wrote ? "run" : "launch"));

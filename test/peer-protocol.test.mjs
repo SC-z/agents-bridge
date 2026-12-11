@@ -1343,8 +1343,8 @@ describe("peer endpoint", () => {
 
   const authLine = () => JSON.stringify({ type: "auth", token: endpoint.peerToken }) + "\n";
 
-  function receiveMessage(fromSocket, text) {
-    const frame = buildFrame({ text, fromSocket });
+  function receiveMessage(fromSocket, text, inReplyTo) {
+    const frame = { ...buildFrame({ text, fromSocket }), inReplyTo };
     return new Promise((resolve, reject) => {
       const unsubscribe = endpoint.onMessage((record) => {
         if (record.msgId !== frame.msg_id) return;
@@ -1450,6 +1450,20 @@ describe("peer endpoint", () => {
     assert.ok(endpoint.drainInbox(100).some((entry) => entry.inReplyTo === request));
   });
 
+  it("matches a direct reply from the target before its Desktop transcript arrives", async t => {
+    await endpoint.start();
+    t.mock.method(endpoint, "send", async (target, _text, { msgId }) => {
+      await receiveMessage("other-peer", "wrong socket", msgId);
+      await receiveMessage(target, "explicit SendMessage reply");
+      return msgId;
+    });
+    const response = await endpoint.sendAndWait("desktop-peer", "hello", {
+      timeoutMs: 300, transcriptSession: { sessionId: "direct-session", cwd: "unused" },
+    });
+    assert.equal(response.reply?.text, "explicit SendMessage reply");
+    assert.equal(endpoint.readDelivery(response.msgId).pending, false);
+  });
+
   it("does not consume a Desktop request when its peer sends an unrelated notification", async (t) => {
     await endpoint.start();
     const dir = path.join(projectsDir, "correlated-desktop");
@@ -1459,7 +1473,7 @@ describe("peer endpoint", () => {
     t.mock.method(endpoint, "send", async (target, text, options) => {
       request = options.msgId;
       fs.writeFileSync(file, JSON.stringify({ uuid: request, isMeta: true, message: { role: "user", content: text } }) + "\n");
-      await receiveMessage(target, "Unrelated peer notification");
+      await receiveMessage(target, "Unrelated peer notification", "another-request");
       return request;
     });
     const response = await endpoint.sendAndWait("correlated-desktop", "hello", {

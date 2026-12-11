@@ -100,10 +100,14 @@ test("callbacks are deterministic, hop-bounded, and preserve orphaned targets", 
   assert.equal(cb1.requestId, deterministicCallbackId(req, "completed"));
   assert.equal(cb1.requestId, cb2.requestId);
   assert.equal(cb1.notifyOnFinish, false);
-  assert.equal(cb1.hopCount, 1);
+  assert.equal(cb1.hopCount, 0);
   assert.equal(cb1.status, "paused");
   assert.equal(cb1.pauseCode, "ORPHANED_REPLY_TARGET");
   assert.match(cb1.prompt, /Found root cause/);
+  const long = store.enqueueCallback(completed, { status: "paused", noticeKind: "permission_required",
+    output: "start" + "x".repeat(9000) + "tail conclusion" });
+  assert.match(long.prompt, /startx{5495}\n\[truncated; use read_board_delivery/);
+  assert.ok(long.prompt.endsWith("tail conclusion"));
 
   // Deduplicated notice callback
   const n1 = store.enqueueCallback(completed, { status: "paused", noticeKind: "needs_attention", diagnostic: { code: "WAITING_ON_APPROVAL", reason: "Approve tool" } });
@@ -277,14 +281,19 @@ test("task chains sharing a taskGroupId increment hopCount and reject unbounded 
   let last;
   for (let i = 0; i <= 4; i++) {
     last = store.enqueue({
+      replyTo: { agentId: "codex-desktop", sessionId: String(i % 2), cwd: dir },
       requestId: randomUUID(),
       taskGroupId: groupId,
-      target: { agentId: "codex-desktop", sessionId: `t-${i}`, cwd: dir },
+      target: { agentId: "codex-desktop", sessionId: String((i + 1) % 2), cwd: dir },
       prompt: `hop ${i}`,
     }).entry;
     assert.equal(last.hopCount, i);
   }
+  store.markTerminal(last.seq, { status: "completed" });
+  const [{ entry, payload }] = [...store.pendingNotifications()];
+  assert.equal(store.enqueueCallback(entry, payload).hopCount, 4);
   assert.throws(() => store.enqueue({
+    replyTo: last.target,
     requestId: randomUUID(),
     taskGroupId: groupId,
     target: { agentId: "codex-desktop", sessionId: "t-5", cwd: dir },
@@ -313,4 +322,23 @@ test("newer entry schemaVersion > 1 files are preserved untouched instead of qua
   assert.equal(fs.existsSync(`${futureFile}.corrupt`), false);
   assert.deepEqual(reopened.skippedFutureEntries, ["99.json"]);
   assert.ok(reopened.nextSeq >= 100);
+});
+
+test("hub dispatches share a task budget but callbacks never increase delegation depth", t => {
+  const dir = makeTempDir(t);
+  const store = new LocalBoardStore({ root: path.join(dir, "board") });
+  store.initialize();
+  const taskGroupId = randomUUID();
+  const replyTo = { agentId: "codex-desktop", sessionId: "coordinator", cwd: dir };
+  const send = i => store.enqueue({ requestId: randomUUID(), taskGroupId, replyTo, prompt: String(i),
+    target: { agentId: "claude-desktop", sessionId: String(i % 2), cwd: dir } }).entry;
+  const finish = entry => {
+    assert.equal(entry.hopCount, 0);
+    store.markTerminal(entry.seq, { status: "completed" });
+    assert.equal(store.enqueueCallback(entry, { status: "completed" }).hopCount, 0);
+    assert.equal(store.getBySeq(entry.seq).callbackDispatched, true);
+  };
+  [send(0), send(1)].forEach(finish);
+  for (let i = 2; i < 32; i++) finish(send(i));
+  assert.throws(() => send(32), { code: "BOARD_GROUP_TASK_LIMIT_EXCEEDED" });
 });

@@ -13,7 +13,7 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const TRANSCRIPT_ROW_LIMIT = 4096;
 const TRANSCRIPT_BYTE_LIMIT = 32 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
-const RESTART_NOTICE = "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.";
+
 
 function transcriptFailure(code = "ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED") {
   return Object.assign(new Error("Native Antigravity reply observation is unavailable; retain the original receipt and do not resend."), { code });
@@ -158,9 +158,9 @@ export async function captureAntigravityObservation({ home = os.homedir(), conve
   }
 }
 
-export async function observeAntigravityDelivery(record, { home = os.homedir(), list = listAntigravityConversations } = {}) {
+export async function observeAntigravityDelivery(record, { home = os.homedir(), list = listAntigravityConversations, now = Date.now } = {}) {
   if (record?.surface !== "desktop" || !["accepted", "unknown", "sent_unconfirmed"].includes(record.status)) return record;
-  const observation = (status, code) => ({ ...record, replyObservation: { status, code, source: "native-transcript", retrySafe: false } });
+  const observation = (status, code, progress) => ({ ...record, replyObservation: { status, code, ...(progress && { progress }), source: "native-transcript", retrySafe: false } });
   try {
     if (!UUID.test(record.conversationId ?? "") || !/^[a-f0-9]{64}$/.test(record.digest ?? "") || !isValidAgentId(record.sender?.provider)
         || typeof record.sender.id !== "string" || !record.sender.id) throw transcriptFailure();
@@ -188,20 +188,33 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     if (roots.length !== 1) return observation("ambiguous", "ANTIGRAVITY_REPLY_AMBIGUOUS");
     const root = roots[0];
     let reply;
+    let replyBounded = false;
     for (const step of snapshot.steps.filter((step) => step.index > root.index)) {
-      if (step.type === 14 || step.executionId !== root.executionId) break;
-      if (step.type === 101) {
-        if (step.message?.hidden && step.message.sender === "system" && step.message.content === RESTART_NOTICE) continue;
-        if (!reply) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERLEAVED");
+      if (step.type === 14) {
+        if (!reply) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERRUPTED_BY_USER");
+        replyBounded = true;
         break;
       }
-      reply = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
+      if (step.type === 101) {
+        if (!step.message || (step.message.hidden && step.message.sender === "system")) continue;
+        if (!reply) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERLEAVED");
+        replyBounded = true;
+        break;
+      }
+      if (step.type !== 15) continue;
+      reply = step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
         && step.finishedAt !== null && step.completedAt !== null && step.finishedAt >= root.createdAt && step.completedAt >= step.finishedAt ? step : null;
     }
-    if (!reply) return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED");
     const current = (await list({ home, surface: "desktop", limit: 1000 })).filter((row) => row.conversationId === record.conversationId);
     if (current.length !== 1 || current[0].surface !== "desktop" || current[0].projectId !== matches[0].projectId || canonicalCwd(current[0].cwd) !== canonicalCwd(record.cwd)) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
-    if (current[0].status !== "CASCADE_RUN_STATUS_IDLE") return observation("pending", "ANTIGRAVITY_REPLY_STILL_RUNNING");
+    const last = snapshot.steps.at(-1) ?? root;
+    const activity = last.completedAt ?? last.createdAt;
+    const progress = { lastStepIndex: last.index, lastStepType: last.type, lastActivityAt: activity == null ? null : new Date(activity).toISOString(), conversationStatus: current[0].status };
+    if (!reply && current[0].status === "CASCADE_RUN_STATUS_IDLE" && now() - root.createdAt >= 15000) {
+      return observation("ambiguous", "ANTIGRAVITY_IDLE_WITHOUT_REPLY");
+    }
+    if (!reply) return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED", progress);
+    if (!replyBounded && current[0].status !== "CASCADE_RUN_STATUS_IDLE") return observation("pending", "ANTIGRAVITY_REPLY_STILL_RUNNING", progress);
     if (Buffer.byteLength(reply.response) > 256 * 1024) throw transcriptFailure("ANTIGRAVITY_REPLY_LIMIT");
     const evidence = { source: "native-transcript", nativeMessageId: root.message.id, rootStepIndex: root.index, replyStepIndex: reply.index,
       executionId: root.executionId, trajectoryId: snapshot.trajectoryId, replySha256: crypto.createHash("sha256").update(reply.response).digest("hex") };

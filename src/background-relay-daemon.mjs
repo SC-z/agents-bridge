@@ -19,7 +19,7 @@ async function startDesktopRelay({ env, statusFile }) {
   }
 }
 
-export async function runBackgroundDaemon({ env = process.env, exit = code => process.exit(code) } = {}) {
+export async function runBackgroundDaemon({ env = process.env, exit = code => process.exit(code), maxDrainMs = 120_000 } = {}) {
   const config = readRelayConfiguration({ env });
   if (!config.enabled) throw relayFailure("WORKER_RELAY_DISABLED", "The independent background relay is disabled");
   const configuration = JSON.stringify(config);
@@ -47,13 +47,19 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
     await desktopRelay?.stop().catch(error => process.stderr.write(`native relay host shutdown failed: ${error.message}\n`));
     exit(code);
   };
-  const requestStop = code => { requestedExit = code; relay.accepting = false; };
+  let drainStartedAt;
+  const requestStop = code => {
+    requestedExit = code;
+    drainStartedAt ??= Date.now();
+    relay.boardDispatcher.draining = true;
+    relay.accepting = false;
+  };
   const poll = setInterval(() => {
     if (stopping) return;
     try {
       if (requestedExit === null && (sourceRevision(root) !== revision || JSON.stringify(readRelayConfiguration({ env })) !== configuration)) requestStop(75);
-      if (!relay.accepting && requestedExit === null) requestedExit = 75;
-      if (requestedExit !== null && relay.active.size === 0) void stop(requestedExit);
+      if (!relay.accepting && requestedExit === null) requestStop(75);
+      if (requestedExit !== null && (!relay.hasInFlightWork() || Date.now() - drainStartedAt >= maxDrainMs)) void stop(requestedExit);
     } catch (error) {
       const diagnostic = bridgeDiagnostic(error, { component: "background-relay", operation: "watch_update", readOnly: true });
       try { writeRelayJson(path.join(config.paths.root, "last-service-error.json"), diagnostic); } catch {}

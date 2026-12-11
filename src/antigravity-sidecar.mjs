@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { antigravityBridgeDirectory, serveAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { AntigravityDeliveries } from "./antigravity-deliveries.mjs";
 import { listAntigravityConversations, observeAntigravityDelivery, runAgentApi, sanitizeAntigravityMetadata } from "./antigravity-desktop.mjs";
+import { RELAY_UUID } from "./background-relay-config.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { readProcessAncestry } from "./claude-sender-context.mjs";
 import { recheckCheckoutScope } from "./project-scope.mjs";
@@ -75,9 +76,12 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       return { ...record, ...native };
     }
     if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery);
-    if (request.operation !== "send" || typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.length > 30000 || request.prompt.includes("\0")
+    if (request.operation === "send" && typeof request.prompt === "string" && request.prompt.length > 30000) {
+      throw Object.assign(new Error("Antigravity prompt exceeds 30000 characters"), { code: "ANTIGRAVITY_PROMPT_TOO_LARGE", deliveryState: "not_sent" });
+    }
+    if (request.operation !== "send" || !RELAY_UUID.test(request.requestId ?? "") || !RELAY_UUID.test(request.conversationId ?? "") || typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.includes("\0")
       || typeof request.cwd !== "string" || !path.isAbsolute(request.cwd) || !request.sender || !isValidAgentId(request.sender.provider)
-      || typeof request.sender.id !== "string" || !request.sender.id) throw new Error("Invalid Antigravity delivery request");
+      || typeof request.sender.id !== "string" || !request.sender.id) throw Object.assign(new Error("Invalid Antigravity delivery request"), { code: "ANTIGRAVITY_INVALID_REQUEST", deliveryState: "not_sent" });
     return deliveries.dispatch({ requestId: request.requestId, surface: "desktop", conversationId: request.conversationId, cwd: request.cwd, sender: request.sender, prompt: request.prompt }, async () => {
       await checkParent();
       if (sending.has(request.conversationId)) throw Object.assign(new Error("Another delivery is pending for this conversation"), { deliveryState: "not_sent" });

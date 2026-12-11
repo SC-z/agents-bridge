@@ -135,6 +135,10 @@ export class BackgroundRelay {
     this.schedule();
   }
 
+  hasInFlightWork() {
+    return this.active.size > 0 || this.boardDispatcher.hasHotReloadBlockingWork();
+  }
+
   async close() {
     this.boardDispatcher?.stop();
     await this.agentRegistry?.dispose();
@@ -415,7 +419,7 @@ export class BackgroundRelay {
       job.updatedAt = this.now();
       this.persist(job);
       const result = await this.adapters[job.agent].run({ executable: readiness.executable ?? provider.executable ?? undefined,
-        cwd: job.binding.path, prompt, requestId: job.requestId, sessionId: job.logicalSessionId, env: workerEnv,
+        cwd: job.binding.path, recheckProject: () => this.scope.recheck(job.binding), prompt, requestId: job.requestId, sessionId: job.logicalSessionId, env: workerEnv,
         relayMcp: { command: process.execPath, args: [fileURLToPath(new URL("./background-relay-mcp.mjs", import.meta.url))], env: relayEnv }, signal,
         onEvent: event => {
           if (event?.sessionId && RELAY_UUID.test(event.sessionId)) job.sessionId = event.sessionId;
