@@ -99,7 +99,7 @@ describe("local board tool contract", async () => {
   });
 
   it("tells agents not to poll and not to drive other apps through GUI automation", () => {
-    assert.match(instructions, /do NOT create cron schedules or polling timers/);
-    assert.match(instructions, /NEVER use Computer Use/);
+    assert.match(instructions, /cron schedules or polling timers are not needed/);
+    assert.match(instructions, /Do not use Computer Use/);
   });
 });

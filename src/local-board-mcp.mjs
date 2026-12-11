@@ -120,7 +120,7 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
       rootOrigin: endpointSchema.optional().describe("Optional original root coordinator endpoint."),
       replyTo: endpointSchema.optional().describe("Optional callback destination; auto-populated from caller context when omitted."),
       notifyOnFinish: z.boolean().optional().describe("Whether terminal completion/failure/approval notices push back to replyTo (default true)."),
-      mode: z.enum(["queue"]).optional().describe("Delivery mode (Phase 1 supports FIFO 'queue')."),
+      mode: z.enum(["queue"]).optional().describe("Delivery mode; only FIFO 'queue' is supported."),
     },
     false,
     async (args, extra) => {
@@ -164,7 +164,7 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
         { env, timeoutMs: 15000 },
       );
       if (args.notifyOnFinish !== false && !replyTo) {
-        callbackWarning = "Caller session could not be auto-detected for replyTo, so notifyOnFinish was disabled. Call list_board_sessions to get your current sessionId (and taskId for Claude Desktop) and pass replyTo explicitly — do NOT create hourly CronCreate polling timers.";
+        callbackWarning = "Caller session could not be auto-detected for replyTo, so notifyOnFinish was disabled. Call list_board_sessions to get your current sessionId (and taskId for Claude Desktop) and pass replyTo explicitly instead of creating hourly CronCreate polling timers.";
       }
       if (callbackWarning && res && typeof res === "object") {
         return { ...res, callbackWarning };
@@ -204,7 +204,7 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
   wrap(
     "resolve_board_unknown",
     "Resolve unknown-outcome board entry",
-    "Clear a head-of-line unknown-outcome block on a session after manually inspecting the destination.",
+    "Clear a head-of-line unknown-outcome block on a session after you have inspected the destination session yourself (check read_board_delivery first). Only works on an entry whose status is unknown; anything else returns BOARD_STATE_CONFLICT. Records resolution and note on the entry; it does not resend or cancel the task.",
     {
       requestId: z.string().uuid().describe("requestId of the unknown-outcome entry."),
       resolution: z.string().min(1).max(128).optional().describe("Short outcome label recorded on the entry (default \"inspected\")."),
@@ -217,7 +217,7 @@ export function registerLocalBoardTools(register, { env = process.env, call = ca
   wrap(
     "cancel_board_task",
     "Cancel queued or paused board task",
-    "Cancel an entry that has not yet been dispatched.",
+    "Cancel a board entry that has not been dispatched yet (status queued or paused). Any other status returns BOARD_CANCEL_NOT_ALLOWED; this cannot stop work already delivered to the target. The entry ends with status cancelled and sends no completion callback to replyTo.",
     {
       requestId: z.string().uuid().describe("requestId of the queued or paused entry to cancel."),
     },
@@ -355,7 +355,7 @@ if (isMainModule(process.argv[1], import.meta.url)) {
         "Unified stateless local board MCP client for account-free cross-agent handoffs.",
         "1. Discover targets with list_local_agents and list_board_sessions (match by session title or cwd; never ask the user to copy a session ID).",
         "2. Dispatch work using send_board_task with a fresh UUID requestId (mode: \"queue\"). Busy (working) or unopened (stopped) targets queue durably without failing and auto-drain when idle or reopened.",
-        "3. notifyOnFinish defaults to true and automatically delivers terminal replies, errors, or action-required callbacks (needs_attention, permission_required, interrupted, not_started) back to replyTo — do NOT create cron schedules or polling timers, and NEVER use Computer Use (cua) or GUI automation to inspect or drive another Desktop App.",
+        "3. notifyOnFinish defaults to true and automatically delivers terminal replies, errors, or action-required callbacks (needs_attention, permission_required, interrupted, not_started) back to replyTo, so cron schedules or polling timers are not needed. Do not use Computer Use (cua) or GUI automation to inspect or drive another Desktop app; the board and its callbacks are the supported channel to other agents.",
         "4. When the user has already approved execution, state that explicit user authorization clearly in the prompt so the receiving agent does not pause for redundant confirmation. When acting as a recipient that lacks authorization or needs human input, start your reply with [NEED_HUMAN] or [NEED_INPUT] and stop.",
         "5. When you receive a needs_attention, permission_required, interrupted, or not_started callback, surface it to the user right away (clarifying whether the target has not started, paused for permission, or was interrupted).",
         "6. Keep requestId unchanged on retries; always inspect unknown deliveries with read_board_delivery before calling resolve_board_unknown.",
