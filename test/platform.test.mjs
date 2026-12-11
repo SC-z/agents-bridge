@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { stableNodeBin } from "../src/install-paths.mjs";
 
 import {
   IS_WINDOWS,
@@ -138,7 +139,7 @@ describe("platform facts", () => {
     const env = spawnEnv();
     const separator = IS_WINDOWS ? ";" : ":";
     const dirs = env.PATH.split(separator);
-    assert.ok(dirs.includes(path.dirname(process.execPath)), "node's own directory is missing from PATH");
+    assert.ok(dirs.includes(path.dirname(stableNodeBin())), "node's own directory is missing from PATH");
     assert.equal(new Set(dirs).size, dirs.length, "PATH contains duplicate entries");
   });
 
@@ -664,7 +665,7 @@ describe("resolveCodexDesktopNodeBin", () => {
         platform,
         resourcesDir,
       });
-      assert.equal(runtime.path, process.execPath, platform);
+      assert.equal(runtime.path, stableNodeBin(), platform);
       assert.equal(runtime.source, "process.execPath", platform);
     }
   });
@@ -675,7 +676,7 @@ describe("resolveCodexDesktopNodeBin", () => {
       platform: "darwin",
       resourcesDir: path.join(runtimeDir, "missing-bundle"),
     });
-    assert.equal(runtime.path, process.execPath);
+    assert.equal(runtime.path, stableNodeBin());
     assert.equal(runtime.source, "process.execPath");
   });
 });

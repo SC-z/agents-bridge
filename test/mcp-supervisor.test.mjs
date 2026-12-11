@@ -646,10 +646,16 @@ it("keeps forking workers after Homebrew replaces its Node.js keg", { skip: proc
   const brew = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-node-keg-")));
   t.after(() => fs.rmSync(brew, { recursive: true, force: true }));
   const nodeKeg = (version) => path.join(brew, "Cellar", "node", version);
+  const realNode = fs.realpathSync.native(process.execPath);
+  // A Homebrew node links libnode through @rpath (../lib), so the copied keg needs it beside bin/.
+  const realLib = path.join(path.dirname(realNode), "..", "lib");
+  const sharedLibs = fs.existsSync(realLib) ? fs.readdirSync(realLib).filter(name => /^libnode\b.*\.(dylib|so)/.test(name)) : [];
   for (const version of ["1", "2"]) {
     fs.mkdirSync(path.join(nodeKeg(version), "bin"), { recursive: true });
-    fs.copyFileSync(fs.realpathSync.native(process.execPath), path.join(nodeKeg(version), "bin", "node"), fs.constants.COPYFILE_FICLONE);
+    fs.copyFileSync(realNode, path.join(nodeKeg(version), "bin", "node"), fs.constants.COPYFILE_FICLONE);
     fs.chmodSync(path.join(nodeKeg(version), "bin", "node"), 0o755);
+    if (sharedLibs.length) fs.mkdirSync(path.join(nodeKeg(version), "lib"));
+    for (const name of sharedLibs) fs.copyFileSync(path.join(realLib, name), path.join(nodeKeg(version), "lib", name), fs.constants.COPYFILE_FICLONE);
   }
   fs.mkdirSync(path.join(brew, "opt"));
   const alias = path.join(brew, "opt", "node");

@@ -7,6 +7,7 @@ import test from "node:test";
 import { installBackgroundRelay } from "../scripts/install-background-relay.mjs";
 import { configureRelay, writeRelayJson } from "../src/background-relay-config.mjs";
 import { RELAY_SERVICE_OWNER, relayServiceRuntimeId } from "../src/background-relay-service.mjs";
+import { stableNodeBin } from "../src/install-paths.mjs";
 
 const SECRET = "never-persist-worker-or-account-secret";
 const healthy = { schemaVersion: 1, pid: 123, version: "1.25.3", transportReady: true, accepting: true, desktopRequired: false };
@@ -263,7 +264,7 @@ test("the relay moves to the current Node when the saved one cannot run this pac
   old.state.nodeVersion = "v22.12.9";
   await old.install();
   assert.notEqual(savedNode(old), tooOld);
-  assert.equal(savedNode(old), process.execPath);
+  assert.equal(savedNode(old), stableNodeBin());
 
   const enough = fixture(t);
   fs.writeFileSync(path.join(enough.root, "package.json"), JSON.stringify({ version: healthy.version, engines: { node: ">=22.13" } }));
