@@ -406,6 +406,23 @@ test("malformed durable receipts fail visibly without replacing their evidence",
   assert.equal(fs.readFileSync(file, "utf8"), "malformed receipt");
 });
 
+test("an expired board drain deadline cannot abandon active workers", async t => {
+  const box = await fixture(t, { hold: true });
+  box.relay.boardDispatcher.stop();
+  const { entry } = box.relay.boardStore.enqueue({ requestId: randomUUID(), prompt: "review",
+    target: { agentId: "claude-desktop", sessionId: "test", cwd: box.project } });
+  box.relay.boardStore.beginDispatch(entry.seq);
+  box.relay.boardStore.markAccepted(entry.seq);
+  const job = await box.send({ agent: "codex" });
+  await until(() => box.runs.length === 1);
+  await box.call("drain");
+  assert.equal(box.relay.hasInFlightWork({ boardDrainExpired: true }), true);
+  box.runs[0].finish();
+  assert.equal((await box.wait(job.requestId)).status, "completed");
+  assert.equal(box.relay.hasInFlightWork(), true);
+  assert.equal(box.relay.hasInFlightWork({ boardDrainExpired: true }), false);
+});
+
 test("draining refuses new work while finishing queued work already accepted", async (t) => {
   const box = await fixture(t, { hold: true, limits: { maxConcurrent: 1 } });
   const first = await box.send();
@@ -540,6 +557,28 @@ test("completed worker receipts are pruned when maxRecords is reached instead of
   assert.equal((await box.wait(fifth.requestId)).status, "completed");
   assert.ok(box.relay.jobs.size <= 4);
   assert.equal(box.relay.jobs.has(ids[0]), false);
+});
+
+test("overview and group closure work over the relay socket and reject worker callers", async t => {
+  const box = await fixture(t, { hold: true });
+  box.relay.boardDispatcher.stop();
+  const { entry } = box.relay.boardStore.enqueue({ requestId: randomUUID(), prompt: "inspect",
+    target: { agentId: "codex", cwd: box.project } });
+  const serving = await serveBackgroundRelay(box.relay);
+  t.after(() => serving.close());
+  const connection = relayConnection(box.env);
+  const params = { taskGroupId: entry.taskGroupId };
+  const call = (method, args = params) => callBackgroundRelay(method, args, { connection });
+  assert.equal((await call("board_overview")).summary.openGroups, 1);
+  await box.send();
+  await until(() => box.runs.length === 1);
+  const worker = { endpoint: connection.endpoint, ...box.credentials(box.runs[0]) };
+  for (const method of ["board_overview", "board_close_group"]) {
+    await assert.rejects(callBackgroundRelay(method, params, { connection: worker }), { code: "WORKER_METHOD_NOT_ALLOWED" });
+  }
+  assert.equal((await call("board_close_group", { ...params, note: "finished" })).status, "done");
+  assert.equal((await call("board_overview")).groups.length, 0);
+  assert.equal((await call("board_overview", { ...params, includeDone: true })).groups[0].closeNote, "finished");
 });
 
 test("board discovery applies authorization and state before limits to sessions and cursors", async t => {

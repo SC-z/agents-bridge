@@ -50,6 +50,25 @@ describe("Desktop project task delivery", () => {
     assert.throws(() => decodeNativeToolResult({}), e => e.sent === undefined && e.deliveryState === undefined);
   });
 
+  it("does not turn a failed return-phase metadata read into an unsent message", async () => {
+    const rejected = { isError: true, contentItems: [{ type: "inputText", text: "metadata timeout" }] };
+    const options = {
+      strict: true, resolveExecutor: stubExecutor,
+      authorize: async ({ phase }) => { if (phase === "return") decodeNativeToolResult(rejected); },
+      dispatch: async () => nativeResult({}),
+      dispatchDesktop: async () => nativeResult({}),
+    };
+    const request = { operation: "send_message_to_thread", arguments: { threadId: "target", prompt: "send once" } };
+    for (const payload of [request, { targetThreadId: "target", message: "send once" }]) {
+      const result = await handleRelayRequest(payload, options);
+      assert.equal(result.ok, false);
+      assert.match(result.error.message, /metadata timeout/);
+      assert.equal(result.error.sent, undefined);
+    }
+    const refused = await handleRelayRequest(request, { ...options, dispatchDesktop: async () => rejected });
+    assert.equal(refused.error.sent, false);
+  });
+
   it("keeps Desktop permissions opt-in and honors an explicit disable over the shared setting", () => {
     const env = { CODEX_HOME: tempHome() };
     assert.equal(desktopTasksConfigured(env), false);

@@ -25,7 +25,7 @@ export class LocalBoardDispatcher {
     this.monitorIntervalMs = monitorIntervalMs;
     this.nextSweepAt = 0;
     this.monitor = new LocalBoardMonitor({ ...monitorOptions, store, stuckAlertMs: monitorOptions.stuckAlertMs ?? stuckNoticeAfterMs,
-      probe: target => registry.get(target.agentId)?.adapter?.probeSessionState(target),
+      probe: (target, receipt) => registry.get(target.agentId)?.adapter?.probeSessionState(target, receipt),
       observe: entry => this.#run("o:" + entry.seq, entry.seq, () => this.#observe(entry)),
       recover: (entry, payload) => this.#emit(entry, payload), onStuckNotice,
       onAlert: item => {
@@ -263,8 +263,12 @@ export class LocalBoardDispatcher {
     const adapter = this.registry.get(entry.target.agentId)?.adapter;
     if (!adapter?.observeCompletion) return false;
     const obs = await adapter.observeCompletion(entry);
-    if (!obs || obs.status === "running") {
-      if (obs?.progress) this.store.updateProgress(entry.seq, obs.progress);
+    if (!obs) return false;
+    if (obs.status === "running") {
+      if (this.store.sessions.get(entry.sessionKey)?.pauseCode === "WAITING_ON_APPROVAL") {
+        this.store.setSessionState(entry.sessionKey, "working");
+      }
+      if (obs.progress) this.store.updateProgress(entry.seq, obs.progress);
       return false;
     }
     if (obs.status === "paused") {
@@ -280,6 +284,10 @@ export class LocalBoardDispatcher {
         diagnostic: { code, reason: obs.reason ?? "Target session is waiting for human approval" } }));
     }
     if (!["completed", "failed", "unknown"].includes(obs.status)) return false;
+    const session = this.store.sessions.get(entry.sessionKey);
+    if (session?.pauseCode === "WAITING_ON_APPROVAL" || session?.sessionState === "working") {
+      this.store.setSessionState(entry.sessionKey, "waiting");
+    }
     return this.#settle(entry.seq, { status: obs.status, deliveryState: obs.deliveryState ?? (obs.status === "completed" ? "sent" : "unknown"),
       output: obs.output ?? null, diagnostic: obs.diagnostic ?? null });
   }

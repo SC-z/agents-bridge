@@ -34,12 +34,21 @@ export function privateRelayDirectory(directory) {
   return protectPrivateRelayDirectory(directory);
 }
 
-// durable:false skips fsync for derived, rebuildable state (rename stays atomic).
-export function writeRelayJson(file, value, { durable = true } = {}) {
-  const directory = path.dirname(file);
-  const temporary = path.join(directory, `.${path.basename(file)}.${randomUUID()}.tmp`);
+// Validate the exact bytes before a related receipt is committed.
+export function prepareRelayJson(file, value, { durable = true } = {}) {
   const encoded = JSON.stringify(value, null, 2) + "\n";
   if (Buffer.byteLength(encoded) > 4 * 1024 * 1024) throw relayFailure("WORKER_STORAGE_LIMIT", "Relay state exceeds its storage limit");
+  return () => writeEncodedRelayJson(file, encoded, durable);
+}
+
+// durable:false skips fsync for derived, rebuildable state (rename stays atomic).
+export function writeRelayJson(file, value, options) {
+  prepareRelayJson(file, value, options)();
+}
+
+function writeEncodedRelayJson(file, encoded, durable) {
+  const directory = path.dirname(file);
+  const temporary = path.join(directory, `.${path.basename(file)}.${randomUUID()}.tmp`);
   const ticket = beginPrivateRelayWrite(file);
   let descriptor;
   try {

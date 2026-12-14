@@ -59,6 +59,12 @@ function errorCode(err) {
   return typeof err?.code === "string" ? err.code : "NATIVE_DISPATCH_FAILED";
 }
 
+function dispatchErrorResponse(err, dispatchReturned) {
+  // An unsent metadata read during return verification says nothing about the original dispatch.
+  const unsent = !dispatchReturned && err?.sent === false && err?.reachedCompanion !== true;
+  return errorResponse(errorCode(err), err?.message ?? String(err), unsent ? false : undefined, err);
+}
+
 export function createNativeScopeAuthorizer({ dispatchDesktop, env = process.env } = {}) {
   const roots = createHardenedRootPolicy(env);
   if (typeof dispatchDesktop !== "function") throw new Error("Native metadata dispatcher is required");
@@ -270,10 +276,12 @@ export async function handleRelayRequest(
     );
   }
 
+  let dispatchReturned = false;
   try {
     const result = await dispatch({ executorThreadId, targetThreadId, message }, {
       ...(strict ? { beforeSend: () => authorize({ executorThreadId, targetThreadId, operation: "send_message_to_thread", phase: "write", expected: authorization }) } : {}),
     });
+    dispatchReturned = true;
     if (strict) await authorize({ executorThreadId, targetThreadId, operation: "send_message_to_thread", phase: "return", expected: authorization, result });
     if (result?.success !== true || result?.isError === true) {
       const detail = typeof result?.error === "string" ? result.error : result?.error?.message;
@@ -281,7 +289,7 @@ export async function handleRelayRequest(
     }
     return { ok: true, v: RELAY_PROTOCOL_VERSION, targetThreadId, executorThreadId, result: result ?? null };
   } catch (err) {
-    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
+    return dispatchErrorResponse(err, dispatchReturned);
   }
 }
 
@@ -291,6 +299,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
     return errorResponse("RELAY_BAD_REQUEST", "expected an allowlisted Desktop operation");
   }
   if (strict && typeof authorize !== "function") return errorResponse("NATIVE_SCOPE_UNVERIFIED", "Hardened relay requires verified current native project and task metadata; no dispatch was attempted", false);
+  let dispatchReturned = false;
   try {
     validateDesktopOperation(payload.operation, payload.arguments);
     if (typeof dispatchDesktop !== "function") {
@@ -313,6 +322,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       ...(strict ? { beforeSend: () => authorize({ ...request, phase: "write", expected: authorization }) } : {}),
     });
     const decoded = decodeNativeToolResult(nativeResult);
+    dispatchReturned = true;
     const checked = strict ? await authorize({ ...request, phase: "return", expected: authorization, result: decoded }) : null;
     return {
       ok: true,
@@ -322,7 +332,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       result: checked?.result ?? decoded,
     };
   } catch (err) {
-    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
+    return dispatchErrorResponse(err, dispatchReturned);
   }
 }
 

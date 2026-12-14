@@ -282,7 +282,7 @@ test("git check exemption is bound to the rechecked project and launch errors re
   assert.ok(f.calls.at(-1).args.includes("--skip-git-repo-check"));
   f.job.stderr.write("launch error " + TOKEN + " " + "y".repeat(1000));
   f.job.close(1);
-  await assert.rejects(pending, e => e.deliveryState === "not-sent" && e.message.includes("launch error")
+  await assert.rejects(pending, e => e.deliveryState === "unknown" && e.message.includes("launch error")
     && !e.message.includes(TOKEN) && e.message.length < 600);
   const denied = fixture({ settings: { cwd, recheckProject: () => process.cwd() } });
   await assert.rejects(denied.run(), { code: "PERMISSION_DENIED" });
@@ -425,7 +425,6 @@ test("launch failure before stdin is not sent and partial input failure is unkno
   await assert.rejects(early.run(), { code: "SPAWN_FAILED", phase: "launch", deliveryState: "not-sent", sent: false });
   const partial = fixture();
   const { pending } = await launched(partial);
-  partial.job.event({ type: "thread.started", thread_id: PROVIDER_ID });
   partial.job.stdin.emit("error", new Error(TOKEN));
   await assert.rejects(pending, { code: "STDIN_ERROR", phase: "send", deliveryState: "unknown", sent: false });
   assert.equal(partial.job.writes.length, 1);
@@ -440,22 +439,23 @@ test("abort before launch starts no process and abort after stdin never retries"
   const after = new AbortController();
   const f = fixture({ settings: { signal: after.signal } });
   const { pending } = await launched(f);
-  f.job.event({ type: "thread.started", thread_id: PROVIDER_ID });
+  assert.equal(f.job.writes.length, 1);
   after.abort();
   await assert.rejects(pending, { code: "ABORTED", deliveryState: "unknown" });
   assert.equal(f.calls.length, 3);
   assert.equal(f.job.killed, true);
 });
 
-test("bounds output and diagnostics and reports timeout before a provider response as unsent", async () => {
-  for (const [stream, size, expected] of [["stdout", 2 * 1024 * 1024, "unknown"], ["stderr", 256 * 1024, "not-sent"]]) {
+test("output limits and timeouts after writing stdin leave delivery uncertain even without stdout", async () => {
+  for (const [stream, size] of [["stdout", 2 * 1024 * 1024], ["stderr", 256 * 1024]]) {
     const f = fixture();
     const { pending } = await launched(f);
     f.job[stream].write("x".repeat(size + 1));
-    await assert.rejects(pending, { code: "OUTPUT_LIMIT", deliveryState: expected });
+    await assert.rejects(pending, { code: "OUTPUT_LIMIT", deliveryState: "unknown" });
   }
   const timed = fixture({ settings: { timeoutMs: 30 } });
-  await assert.rejects(timed.run(), { code: "TIMEOUT", deliveryState: "not-sent" });
+  await assert.rejects(timed.run(), { code: "TIMEOUT", deliveryState: "unknown" });
+  assert.equal(timed.job.writes.length, 1);
   assert.equal(timed.calls.length, 3);
 });
 

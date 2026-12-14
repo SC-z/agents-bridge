@@ -273,7 +273,8 @@ export async function runCodexWorker({ executable, cwd, recheckProject, prompt, 
     let pendingEvents = Promise.resolve();
     const decoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
-    const state = () => providerSessionId || accepted || stdoutBytes > 0 ? "unknown" : "not-sent";
+    // The child can consume stdin before its first event reaches this process.
+    const state = () => wrote || stdoutBytes > 0 ? "unknown" : "not-sent";
     const finish = (error) => {
       if (settled) return;
       settled = true;

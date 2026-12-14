@@ -381,7 +381,7 @@ function printBoardStatus() {
     lines.push(`[${group.state}] ${group.taskGroupId}  ${group.goal}`);
     for (const member of Object.values(group.participants)) lines.push(`  ${member.agentId} ${member.sessionId ?? "stateless"}  ${member.state}  ${member.now}`);
   }
-  if (attention.length > 10 || open.length > 10) lines.push("Use get_board_overview to inspect more groups or alerts.");
+  if (summary.attentionCount > 10 || summary.openGroups > 10) lines.push("Use get_board_overview to inspect more groups or alerts.");
   const printable = lines.map(line => stripVTControlCharacters(line).replace(/[\u0000-\u001f\u007f-\u009f]/g, " "));
   process.stdout.write(printable.join("\n") + "\n");
 }

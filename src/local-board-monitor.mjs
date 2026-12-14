@@ -29,10 +29,12 @@ export class LocalBoardMonitor {
     const seen = new Set();
     const probes = new Map();
     const probeEntry = entry => {
-      if (!probes.has(entry.sessionKey)) {
-        probes.set(entry.sessionKey, Promise.resolve().then(() => this.probe?.(entry.target)).catch(() => null));
+      // Stateless CLI jobs share an admission queue but have independent execution states.
+      const key = entry.adapterReceipt?.workerRequestId ?? entry.sessionKey;
+      if (!probes.has(key)) {
+        probes.set(key, Promise.resolve().then(() => this.probe?.(entry.target, entry.adapterReceipt)).catch(() => null));
       }
-      return probes.get(entry.sessionKey);
+      return probes.get(key);
     };
     const byGroup = Map.groupBy(store.entries.values(), entry => entry.taskGroupId);
     for (const [groupId, entries] of byGroup) {

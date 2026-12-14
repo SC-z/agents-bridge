@@ -5,6 +5,11 @@ import { sessionKeyFor } from "./local-board-store.mjs";
 const RANK = ["decision", "failure", "unknown", "stuck", "fyi"];
 const active = new Set(["queued", "dispatching", "accepted"]);
 
+function awaitingApproval(entry, store) {
+  const session = store.sessions.get(entry.sessionKey);
+  return entry.status === "accepted" && session?.sessionState === "paused" && session.pauseCode === "WAITING_ON_APPROVAL";
+}
+
 function entryAttention(entry) {
   if (entry.status === "paused") return ["decision", entry.pauseReason || "Delivery is paused", "Inspect this delivery and supply the required decision."];
   if (["failed", "refused", "expired"].includes(entry.status)) return ["failure", entry.diagnostic?.reason || "Delivery " + entry.status, "Read the delivery diagnostic and inspect the target."];
@@ -16,7 +21,8 @@ function currentFinding(item, store) {
   const entry = store.entries.get(item.seq);
   if (!entry || store.groups.get(item.taskGroupId)?.status === "done") return false;
   switch (item.kind) {
-    case "idle_accepted_stall": return entry.status === "accepted" && (store.progress.get(entry.seq)?.lastActivityAt ?? entry.updatedAt) <= item.since;
+    case "idle_accepted_stall": return entry.status === "accepted" && !awaitingApproval(entry, store)
+      && (store.progress.get(entry.seq)?.lastActivityAt ?? entry.updatedAt) <= item.since;
     case "stuck_callback_or_notice": return entry.status === "queued";
     case "unresolved_unknown_block": return store.sessions.get(entry.sessionKey)?.blockedByUnknownSeq === item.blockedByUnknownSeq && ["queued", "unknown"].includes(entry.status);
     case "group_all_idle_stalled": return ["queued", "paused"].includes(entry.status);
@@ -45,7 +51,11 @@ export class LocalBoardNarrator {
       const workstreams = [];
       const issues = groupAlerts.get(group.taskGroupId) ?? [];
       const busy = new Set();
-      for (const entry of entries) {
+      for (const receipt of entries) {
+        // Native approvals pause the live turn. Keep the durable receipt accepted for observation.
+        const entry = awaitingApproval(receipt, store)
+          ? { ...receipt, status: "paused", pauseReason: "Waiting for approval or input in the target session", updatedAt: store.sessions.get(receipt.sessionKey).updatedAt }
+          : receipt;
         counts[entry.status] = (counts[entry.status] ?? 0) + 1;
         if (entry.kind === "task") workstreams.push({ seq: entry.seq, requestId: entry.requestId, agentId: entry.target.agentId,
           status: entry.status, summary: entry.prompt.slice(0, 120).replace(/\s+/g, " ") });
@@ -56,12 +66,12 @@ export class LocalBoardNarrator {
         }
         const key = entry.sessionKey;
         const progress = entry.status === "accepted" ? store.progress.get(entry.seq) : null;
-        const inFlight = entry.status === "dispatching" || entry.status === "accepted";
+        const inFlight = receipt.status === "dispatching" || receipt.status === "accepted";
         if (inFlight) busy.add(key);
         if (inFlight || !busy.has(key)) {
-          const state = inFlight ? "working"
-            : entry.status === "paused" ? "paused" : store.sessions.get(key)?.sessionState ?? "waiting";
-          const now = progress?.summary || progress?.phase || (progress?.lastStepIndex != null ? "Step " + progress.lastStepIndex + " (" + progress.lastStepType + ")" : entry.kind + " " + entry.status);
+          const state = entry.status === "paused" ? "paused" : inFlight ? "working" : store.sessions.get(key)?.sessionState ?? "waiting";
+          const now = (entry.status === "paused" && entry.pauseReason) || progress?.summary || progress?.phase
+            || (progress?.lastStepIndex != null ? "Step " + progress.lastStepIndex + " (" + progress.lastStepType + ")" : entry.kind + " " + entry.status);
           participants[key] = { agentId: entry.target.agentId, sessionId: entry.target.sessionId ?? null, state, now,
             lastSeq: entry.seq, lastActivityAt: progress?.lastActivityAt ?? entry.updatedAt };
         }
@@ -84,6 +94,14 @@ export class LocalBoardNarrator {
   }
 
   write() {
-    writeRelayJson(this.file, this.overview({ includeDone: true }), { durable: false });
+    const snapshot = this.overview({ includeDone: true });
+    try {
+      writeRelayJson(this.file, snapshot, { durable: false });
+    } catch (error) {
+      if (error.code !== "WORKER_STORAGE_LIMIT") throw error;
+      // Keep the CLI current even when the expanded participation and alert data exceed the file limit.
+      writeRelayJson(this.file, { ...snapshot, truncated: true, attention: snapshot.attention.slice(0, 10),
+        groups: snapshot.groups.filter(group => group.status === "open").slice(0, 10) }, { durable: false });
+    }
   }
 }

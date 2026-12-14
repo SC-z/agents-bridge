@@ -176,7 +176,7 @@ export function createCodexDesktopAdapter(descriptor, {
   // Completed text that asks for permission is turned into a pause by the dispatcher.
   const observeCompletion = async (entry) => {
     let res;
-    try { res = await readThread(entry.target.sessionId, true); } catch { return RUNNING; }
+    try { res = await readThread(entry.target.sessionId, true); } catch { return null; }
     const thread = res?.result?.thread;
     const mapped = mapCodexThreadState(thread?.status);
     if (mapped.state === "paused") return { status: "paused", pauseCode: mapped.pauseCode, reason: "Codex Desktop is waiting for user approval or input" };
@@ -382,12 +382,14 @@ export function createAntigravityDesktopAdapter(descriptor, {
     try { record = await callDesktop({ operation: "receipt", requestId: entry.adapterReceipt?.requestId ?? entry.requestId }); } catch { return RUNNING; }
     if (record?.status === "reply_received") return { status: "completed", deliveryState: "sent", output: record.result?.response ?? record.result?.reply ?? "" };
     if (record?.status === "failed") return { status: "failed", deliveryState: record.diagnostic?.deliveryState ?? "not_sent", diagnostic: record.diagnostic };
+    if (record?.status === "unknown") return { status: "unknown", deliveryState: "unknown", diagnostic: record.diagnostic };
     const observation = record?.replyObservation;
     if (["ambiguous", "unavailable"].includes(observation?.status)) {
-      return { status: "unknown", deliveryState: "sent", diagnostic: { code: observation.code ?? "ANTIGRAVITY_OBSERVATION_FAILED",
-        reason: "Antigravity accepted the handoff but its reply could not be verified. Inspect the target conversation." } };
+      const accepted = record.status === "accepted";
+      return { status: "unknown", deliveryState: accepted ? "sent" : "unknown", diagnostic: { code: observation.code ?? "ANTIGRAVITY_OBSERVATION_FAILED",
+        reason: accepted ? "Antigravity accepted the handoff but its reply could not be verified. Inspect the target conversation."
+          : "Antigravity delivery could not be verified. Inspect the target conversation." } };
     }
-    if (record?.status === "unknown") return { status: "unknown", deliveryState: "unknown", diagnostic: record.diagnostic };
     return observation?.progress ? { status: "running", progress: observation.progress } : RUNNING;
   };
 
@@ -401,8 +403,12 @@ export function createBuiltinCliAdapter(descriptor, { backgroundRelay = null } =
   return {
     listSessions: async () => [],
     // While the relay drains for an update or its queue is saturated, hold board work instead of failing it.
-    probeSessionState: async () => {
+    probeSessionState: async (_target, receipt) => {
       if (!backgroundRelay) return { state: "stopped", code: "BUILTIN_ADAPTER_MISSING" };
+      if (receipt?.workerRequestId) {
+        const job = backgroundRelay.jobs.get(receipt.workerRequestId);
+        return { state: ["queued", "running"].includes(job?.status) ? "working" : "waiting" };
+      }
       let queued = 0;
       for (const job of backgroundRelay.jobs?.values?.() ?? []) if (job.status === "queued") queued++;
       return backgroundRelay.accepting === false || queued >= (backgroundRelay.maxQueued ?? Infinity) ? { state: "working" } : { state: "waiting" };

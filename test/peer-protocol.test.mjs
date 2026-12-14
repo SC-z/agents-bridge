@@ -1454,7 +1454,7 @@ describe("peer endpoint", () => {
     await endpoint.start();
     t.mock.method(endpoint, "send", async (target, _text, { msgId }) => {
       await receiveMessage("other-peer", "wrong socket", msgId);
-      await receiveMessage(target, "explicit SendMessage reply");
+      await receiveMessage(target, "explicit SendMessage reply", msgId);
       return msgId;
     });
     const response = await endpoint.sendAndWait("desktop-peer", "hello", {
@@ -1474,6 +1474,7 @@ describe("peer endpoint", () => {
       request = options.msgId;
       fs.writeFileSync(file, JSON.stringify({ uuid: request, isMeta: true, message: { role: "user", content: text } }) + "\n");
       await receiveMessage(target, "Unrelated peer notification", "another-request");
+      await receiveMessage(target, "Unrelated notification without a correlation id");
       return request;
     });
     const response = await endpoint.sendAndWait("correlated-desktop", "hello", {

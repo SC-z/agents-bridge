@@ -59,7 +59,9 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
     try {
       if (requestedExit === null && (sourceRevision(root) !== revision || JSON.stringify(readRelayConfiguration({ env })) !== configuration)) requestStop(75);
       if (!relay.accepting && requestedExit === null) requestStop(75);
-      if (requestedExit !== null && (!relay.hasInFlightWork() || Date.now() - drainStartedAt >= maxDrainMs)) void stop(requestedExit);
+      if (requestedExit !== null && !relay.hasInFlightWork({ boardDrainExpired: Date.now() - drainStartedAt >= maxDrainMs })) {
+        void stop(requestedExit);
+      }
     } catch (error) {
       const diagnostic = bridgeDiagnostic(error, { component: "background-relay", operation: "watch_update", readOnly: true });
       try { writeRelayJson(path.join(config.paths.root, "last-service-error.json"), diagnostic); } catch {}

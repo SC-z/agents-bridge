@@ -192,6 +192,54 @@ test("full board prunes finished entries, finished outcomes are immutable, and r
   assert.equal(restarted.listSessions()[0].lastAckedSeq, 10);
 });
 
+test("unreferenced open groups stay bounded across pruning and restart", t => {
+  const dir = makeTempDir(t);
+  const options = { root: path.join(dir, "board"), maxEntries: 10 };
+  const store = new LocalBoardStore(options);
+  store.initialize();
+  const target = { agentId: "codex", cwd: dir };
+  const queued = store.enqueue({ requestId: randomUUID(), target, prompt: "still pending" }).entry;
+  for (let i = 0; i < 25; i++) {
+    const { entry } = store.enqueue({ requestId: randomUUID(), target, prompt: String(i) });
+    store.markTerminal(entry.seq, { status: "completed" });
+  }
+  assert.ok(store.groups.size <= 11);
+  assert.ok(store.groups.has(queued.taskGroupId));
+  const state = JSON.parse(fs.readFileSync(store.stateFile));
+  for (let i = 0; i < 20; i++) {
+    const taskGroupId = randomUUID();
+    state.groups[taskGroupId] = { taskGroupId, status: "open", goal: "old", updatedAt: "2020-01-01T00:00:00.000Z" };
+  }
+  fs.writeFileSync(store.stateFile, JSON.stringify(state));
+  const restarted = new LocalBoardStore(options);
+  restarted.initialize();
+  assert.deepEqual(restarted.listGroups(), store.listGroups());
+  for (const entry of restarted.entries.values()) assert.ok(restarted.groups.has(entry.taskGroupId));
+});
+
+test("a full metadata file cannot leave a runnable receipt after a rejected enqueue", t => {
+  const dir = makeTempDir(t);
+  const root = path.join(dir, "board");
+  const store = new LocalBoardStore({ root });
+  store.initialize();
+  const target = { agentId: "codex", cwd: dir };
+  const first = store.enqueue({ requestId: randomUUID(), target, prompt: "first" }).entry;
+  const state = JSON.parse(fs.readFileSync(store.stateFile));
+  // Simulate a board near the relay's 4 MiB limit without creating thousands of files.
+  const padding = 4 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(state, null, 2)) - 256;
+  state.sessions[first.sessionKey].cwd += "x".repeat(padding);
+  fs.writeFileSync(store.stateFile, JSON.stringify(state));
+  store.initialize();
+  const requestId = randomUUID();
+  assert.throws(() => store.enqueue({ requestId, target, prompt: "中".repeat(160) }), { code: "WORKER_STORAGE_LIMIT" });
+  assert.equal(store.getByRequestId(requestId), null);
+  assert.equal(store.nextSeq, 2);
+  assert.deepEqual(fs.readdirSync(store.entriesDir), ["1.json"]);
+  store.initialize();
+  assert.equal(store.getByRequestId(requestId), null);
+  assert.equal(store.nextSeq, 2);
+});
+
 test("expired, paused and never-observed entries owe callbacks; in-flight dispatches are not lease-swept", (t) => {
   const dir = makeTempDir(t);
   let clockMs = 1_000_000;

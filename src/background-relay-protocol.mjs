@@ -42,6 +42,8 @@ const RELAY_METHODS = Object.freeze([
   "board_read",
   "board_list",
   "board_sessions",
+  "board_overview",
+  "board_close_group",
   "board_resolve_unknown",
   "board_cancel",
   "agents_list",

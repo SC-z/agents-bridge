@@ -136,8 +136,9 @@ export class BackgroundRelay {
     this.schedule();
   }
 
-  hasInFlightWork() {
-    return this.active.size > 0 || this.boardDispatcher.hasHotReloadBlockingWork();
+  hasInFlightWork({ boardDrainExpired = false } = {}) {
+    // CLI workers have their own execution deadlines and need the relay to record their results.
+    return this.active.size > 0 || (!boardDrainExpired && this.boardDispatcher.hasHotReloadBlockingWork());
   }
 
   async close() {

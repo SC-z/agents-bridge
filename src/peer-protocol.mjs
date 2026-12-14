@@ -916,8 +916,9 @@ export class PeerEndpoint {
   #receiveMessage(message) {
     const key = message.inReplyTo ?? [...this.pendingMessages].find(([, entry]) => entry.targetSocket === message.fromSocket)?.[0];
     const pending = this.pendingMessages.get(key);
-    const correlated = pending && pending.targetSocket === message.fromSocket && (message.source === "transcript"
-      ? message.inReplyTo === key : message.inReplyTo == null || message.inReplyTo === key);
+    // A Desktop peer can also publish unrelated notifications on the same socket.
+    const correlated = pending && pending.targetSocket === message.fromSocket
+      && (message.inReplyTo === key || (!pending.transcriptSession && message.source !== "transcript" && message.inReplyTo == null));
     if (this.strict && !(key && correlated)) {
       this.log(`ignored uncorrelated inbound peer message from ${message.fromSocket ?? "?"} in hardened mode`);
       return;
@@ -1166,8 +1167,7 @@ export class PeerEndpoint {
   }
 
   /**
-   * Claude answers with a fresh msg_id rather than an in-reply-to field, so a
-   * reply is matched by origin socket and arrival time.
+   * Only peers without a transcript may fall back to socket and arrival time.
    */
   waitForReply(fromSocket, { timeoutMs = 120000, since = Date.now(), afterSequence = null, msgId } = {}) {
     const expectsTranscript = Boolean(msgId && this.sentMessages.get(msgId)?.transcriptSession);

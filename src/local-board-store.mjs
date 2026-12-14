@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { RELAY_UUID, privateRelayDirectory, relayFailure, writeRelayJson } from "./background-relay-config.mjs";
+import { RELAY_UUID, prepareRelayJson, privateRelayDirectory, relayFailure, writeRelayJson } from "./background-relay-config.mjs";
 import { assertPrivateRelayFile } from "./background-relay-storage.mjs";
 import { isValidAgentId } from "./local-agent-registry.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
@@ -134,19 +134,18 @@ export class LocalBoardStore {
   }
 
   // Cursors and open groups can be rebuilt from entries. Explicit group closures need a durable write.
-  #saveState(durable = false) {
+  #state() {
     const sessions = Object.fromEntries([...this.sessions].sort(([a], [b]) => a.localeCompare(b)));
-    writeRelayJson(this.stateFile, { schemaVersion: 1, nextSeq: this.nextSeq, sessions, groups: Object.fromEntries(this.groups), updatedAt: this.now() }, { durable });
+    return { schemaVersion: 1, nextSeq: this.nextSeq, sessions, groups: Object.fromEntries(this.groups), updatedAt: this.now() };
+  }
+
+  #saveState(durable = false) {
+    writeRelayJson(this.stateFile, this.#state(), { durable });
   }
 
   #session(sessionKey, target) {
-    let session = this.sessions.get(sessionKey);
-    if (!session) {
-      session = { sessionKey, agentId: target.agentId, sessionId: target.sessionId ?? null, cwd: target.cwd, sessionState: "waiting", pauseCode: null,
-        lastEnqueuedSeq: 0, lastDeliveredSeq: 0, lastAckedSeq: 0, blockedByUnknownSeq: null, updatedAt: this.now() };
-      this.sessions.set(sessionKey, session);
-    }
-    return session;
+    return this.sessions.get(sessionKey) ?? { sessionKey, agentId: target.agentId, sessionId: target.sessionId ?? null, cwd: target.cwd,
+      sessionState: "waiting", pauseCode: null, lastEnqueuedSeq: 0, lastDeliveredSeq: 0, lastAckedSeq: 0, blockedByUnknownSeq: null, updatedAt: this.now() };
   }
 
   #entry(seq, allowed = null, deliveryState = "not_sent") {
@@ -226,6 +225,7 @@ export class LocalBoardStore {
       }
       this.nextSeq = Math.max(this.nextSeq, entry.seq + 1);
       const session = this.#session(entry.sessionKey, entry.target);
+      this.sessions.set(entry.sessionKey, session);
       if (entry.status === "dispatching") {
         Object.assign(entry, { status: "unknown", deliveryState: "unknown", leaseExpiresAt: null, updatedAt: this.now(),
           diagnostic: { code: "BOARD_DISPATCH_INTERRUPTED", reason: "Daemon restarted while dispatch was in flight; inspect destination before resending", deliveryState: "unknown" } });
@@ -235,11 +235,14 @@ export class LocalBoardStore {
       session.lastEnqueuedSeq = Math.max(session.lastEnqueuedSeq ?? 0, entry.seq);
       if (entry.status === "accepted" || entry.deliveryState === "sent") session.lastDeliveredSeq = Math.max(session.lastDeliveredSeq ?? 0, entry.seq);
       if (entry.status === "completed") session.lastAckedSeq = Math.max(session.lastAckedSeq ?? 0, entry.seq);
-      if (entry.kind === "task" && (!this.groups.has(entry.taskGroupId) || entry.seq >= savedNextSeq)) this.#openGroup(entry);
+      if (entry.kind === "task" && (!this.groups.has(entry.taskGroupId) || entry.seq >= savedNextSeq)) {
+        this.groups.set(entry.taskGroupId, this.#openGroup(entry));
+      }
       this.entries.set(entry.seq, entry);
       this.requestIndex.set(entry.requestId, entry.seq);
     }
     for (const session of this.sessions.values()) this.#refreshBlocked(session);
+    this.#pruneGroups();
     this.#saveState();
   }
 
@@ -255,11 +258,22 @@ export class LocalBoardStore {
       this.progress.delete(entry.seq);
       this.requestIndex.delete(entry.requestId);
     }
-    const referencedGroups = new Set([...this.entries.values()].map(entry => entry.taskGroupId));
-    for (const [id, group] of this.groups) {
-      if (group.status === "done" && !referencedGroups.has(id)) this.groups.delete(id);
-    }
+    this.#pruneGroups();
     this.#saveState();
+  }
+
+  #pruneGroups() {
+    const referencedGroups = new Set([...this.entries.values()].map(entry => entry.taskGroupId));
+    const detached = [];
+    for (const [id, group] of this.groups) {
+      if (referencedGroups.has(id)) continue;
+      if (group.status === "done") this.groups.delete(id);
+      else detached.push(group);
+    }
+    // Keep at most one pruning batch of recent open goals after their last receipt ages out.
+    detached.sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt)));
+    const keep = Math.ceil(this.maxEntries / 10);
+    for (const group of detached.slice(0, -keep)) this.groups.delete(group.taskGroupId);
   }
 
   enqueue({
@@ -308,7 +322,7 @@ export class LocalBoardStore {
     for (const item of this.entries.values()) if (item.sessionKey === sessionKey && ACTIVE_IN_QUEUE.has(item.status)) active++;
     if (active >= this.maxActivePerSession) throw fail("BOARD_SESSION_QUEUE_FULL", `Queue for ${sessionKey} is full`);
 
-    const seq = this.nextSeq++;
+    const seq = this.nextSeq;
     const createdAt = this.now();
     const entry = {
       schemaVersion: 1, seq, requestId, kind, taskGroupId: group, rootOrigin: normalizedRoot, replyTo: normalizedReplyTo,
@@ -317,21 +331,27 @@ export class LocalBoardStore {
       leaseExpiresAt: null, ttlAt: new Date(this.nowMs() + ttlMs).toISOString(), adapterReceipt: null, output: null, outputTruncated: false,
       diagnostic: null, callbackDispatched: false, noticesSent: [], resolution: null, createdAt, updatedAt: createdAt,
     };
-    this.#write(entry);
-    this.entries.set(seq, entry);
-    if (kind === "task") this.#openGroup(entry);
-    this.requestIndex.set(requestId, seq);
+    // Capacity errors must precede the durable receipt, which is sufficient for dispatch on restart.
+    const state = this.#state();
+    state.nextSeq = seq + 1;
     const session = this.#session(sessionKey, normalizedTarget);
-    session.lastEnqueuedSeq = Math.max(session.lastEnqueuedSeq, seq);
-    session.updatedAt = createdAt;
-    this.#saveState();
+    state.sessions[sessionKey] = { ...session, lastEnqueuedSeq: Math.max(session.lastEnqueuedSeq, seq), updatedAt: createdAt };
+    if (kind === "task") state.groups[group] = this.#openGroup(entry);
+    const saveState = prepareRelayJson(this.stateFile, state, { durable: false });
+    this.#write(entry);
+    this.nextSeq = state.nextSeq;
+    this.entries.set(seq, entry);
+    if (kind === "task") this.groups.set(group, state.groups[group]);
+    this.requestIndex.set(requestId, seq);
+    this.sessions.set(sessionKey, state.sessions[sessionKey]);
+    saveState();
     return { entry: structuredClone(entry), duplicate: false };
   }
 
   #openGroup(entry) {
     const previous = this.groups.get(entry.taskGroupId);
-    this.groups.set(entry.taskGroupId, { taskGroupId: entry.taskGroupId, goal: previous?.goal ?? entry.prompt.trim().replace(/\s+/g, " ").slice(0, 160),
-      status: "open", closedAt: null, closeNote: null, updatedAt: entry.createdAt });
+    return { taskGroupId: entry.taskGroupId, goal: previous?.goal ?? entry.prompt.trim().replace(/\s+/g, " ").slice(0, 160),
+      status: "open", closedAt: null, closeNote: null, updatedAt: entry.createdAt };
   }
 
   listGroups() {
@@ -434,6 +454,7 @@ export class LocalBoardStore {
     if (!session) return null;
     if (session.sessionState !== sessionState || session.pauseCode !== pauseCode) {
       Object.assign(session, { sessionState, pauseCode, updatedAt: this.now() });
+      this.onTransition?.();
     }
     return structuredClone(session);
   }

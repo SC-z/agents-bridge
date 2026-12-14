@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { createAntigravityDesktopAdapter } from "../src/local-board-adapters.mjs";
+import { createAntigravityDesktopAdapter, createBuiltinCliAdapter, createCodexDesktopAdapter } from "../src/local-board-adapters.mjs";
 import { LocalBoardDispatcher } from "../src/local-board-dispatcher.mjs";
 import { LocalBoardMonitor } from "../src/local-board-monitor.mjs";
 import { LocalBoardNarrator } from "../src/local-board-narrator.mjs";
@@ -156,6 +156,73 @@ test("Antigravity exposes native progress and settles inconclusive observations 
   }
 });
 
+test("unconfirmed Antigravity sends still hold the queue if the transcript is unavailable or ambiguous", async t => {
+  const { store, send, dir } = fixture(t);
+  for (const status of ["unavailable", "ambiguous"]) {
+    const target = { agentId: "antigravity-desktop", sessionId: status, cwd: dir };
+    const entry = send(status, { target });
+    store.beginDispatch(entry.seq);
+    store.markAccepted(entry.seq);
+    const next = send(status, { target });
+    const adapter = createAntigravityDesktopAdapter({}, { callDesktop: async () => ({
+      status: "unknown", diagnostic: { code: "ANTIGRAVITY_WORKER_UNAVAILABLE" }, replyObservation: { status },
+    }) });
+    const result = await adapter.observeCompletion(entry);
+    assert.equal(result.deliveryState, "unknown");
+    assert.equal(result.diagnostic.code, "ANTIGRAVITY_WORKER_UNAVAILABLE");
+    store.markTerminal(entry.seq, result);
+    assert.equal(store.nextDrainable(entry.sessionKey), null);
+    store.resolveUnknown(entry.requestId);
+    assert.equal(store.nextDrainable(entry.sessionKey).seq, next.seq);
+    store.cancel(next.requestId);
+  }
+});
+
+test("a running built-in worker does not stall just because the queue has capacity", async t => {
+  const { store, send, dir, advance } = fixture(t);
+  const target = { agentId: "codex", cwd: dir };
+  const entry = send("worker", { target });
+  store.beginDispatch(entry.seq);
+  store.markAccepted(entry.seq, { workerRequestId: entry.requestId });
+  const job = { status: "running" };
+  const backgroundRelay = { accepting: true, jobs: new Map([[entry.requestId, job]]) };
+  const adapter = createBuiltinCliAdapter(target, { backgroundRelay });
+  const registry = { reloadIfChanged: () => ({}), get: () => ({ status: "active", adapter }) };
+  const dispatcher = new LocalBoardDispatcher({ store, registry });
+  t.after(() => dispatcher.stop());
+  send("other", { taskGroupId: entry.taskGroupId, pauseCode: "AGENT_DISABLED" });
+  advance(130000);
+  assert.equal((await adapter.probeSessionState(target)).state, "waiting");
+  assert.deepEqual(await dispatcher.sweep(), []);
+  job.status = "completed";
+  await dispatcher.tick();
+  assert.equal(store.getBySeq(entry.seq).status, "completed");
+});
+
+test("native approval appears in the overview until the accepted turn resumes or ends", async t => {
+  const { store, send } = fixture(t);
+  const entry = send("approval");
+  store.beginDispatch(entry.seq);
+  store.markAccepted(entry.seq, { previousTurnId: "old" });
+  let state = "waitingOnApproval";
+  const adapter = createCodexDesktopAdapter({}, { relay: { requestDesktop: async () => {
+    if (state === "unavailable") throw new Error("read failed");
+    return { result: { thread: { status: { type: state } }, turns: [{ id: "current", status: "inProgress" }] } };
+  } } });
+  const registry = { reloadIfChanged: () => ({}), get: () => ({ status: "active", adapter }) };
+  const dispatcher = new LocalBoardDispatcher({ store, registry });
+  t.after(() => dispatcher.stop());
+  const snapshot = () => JSON.parse(fs.readFileSync(dispatcher.narrator.file));
+  for (state of ["waitingOnApproval", "unavailable", "active", "waitingOnUserInput", "idle"]) {
+    await dispatcher.tick();
+    const overview = snapshot();
+    const waiting = !["active", "idle"].includes(state);
+    assert.equal(overview.groups[0].participants[entry.sessionKey].state, waiting ? "paused" : state === "active" ? "working" : "waiting");
+    assert.deepEqual(overview.attention.map(item => item.severity), waiting ? ["decision"] : []);
+    assert.equal(store.getBySeq(entry.seq).status, state === "idle" ? "completed" : "accepted");
+  }
+});
+
 test("running observer progress reaches a participant and the read-only terminal status", async t => {
   const { dir, store, send, advance } = fixture(t);
   const entry = send("active");
@@ -179,6 +246,34 @@ test("running observer progress reaches a participant and the read-only terminal
   const status = execFileSync(process.execPath, [cli, "status"], { env: { ...process.env, AGENT_RELAY_DIRECTORY: dir }, encoding: "utf8" });
   assert.match(status, /1 open groups.*1 active tasks/);
   assert.match(status, /Running integration tests/);
+});
+
+test("an oversized overview replaces the old CLI snapshot with current counts and a bounded preview", t => {
+  const { dir, store, send, advance } = fixture(t);
+  const first = send("worker", { prompt: "任".repeat(160) });
+  const narrator = new LocalBoardNarrator(store, new LocalBoardMonitor({ store }));
+  narrator.write();
+  advance(10000);
+  // Populate only the projection inputs to avoid thousands of fsyncs.
+  const group = store.groups.get(first.taskGroupId);
+  for (let seq = 1; seq <= store.maxEntries; seq++) {
+    const taskGroupId = seq === 1 ? first.taskGroupId : randomUUID();
+    store.groups.set(taskGroupId, { ...group, taskGroupId });
+    store.entries.set(seq, { ...first, seq, taskGroupId, requestId: taskGroupId, status: "failed",
+      diagnostic: { reason: "错".repeat(240) } });
+  }
+  store.nextSeq = store.maxEntries + 1;
+  narrator.write();
+  const snapshot = JSON.parse(fs.readFileSync(narrator.file));
+  assert.equal(snapshot.truncated, true);
+  assert.equal(snapshot.updatedAt, store.now());
+  assert.equal(snapshot.summary.attentionCount, store.maxEntries);
+  assert.equal(snapshot.groups.length, 10);
+  assert.equal(snapshot.attention.length, 10);
+  const cli = fileURLToPath(new URL("../scripts/setup.mjs", import.meta.url));
+  const status = execFileSync(process.execPath, [cli, "status"], { env: { ...process.env, AGENT_RELAY_DIRECTORY: dir }, encoding: "utf8" });
+  assert.match(status, /2048 open groups.*2048 attention/);
+  assert.match(status, /get_board_overview/);
 });
 
 test("pruning removes closed groups once all of their entries are pruned", t => {
